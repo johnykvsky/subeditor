@@ -1,0 +1,286 @@
+use std::time::{Duration, Instant};
+
+use crate::buffer::TextBuffer;
+use crate::selection::SelectionSet;
+
+/// A single atomic text edit in char coordinates, recorded in execution order.
+#[derive(Debug, Clone)]
+pub struct EditOp {
+    pub start: usize,
+    pub removed: String,
+    pub inserted: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeKind {
+    InsertChar,
+    OverwriteChar,
+    DeleteBack,
+    DeleteForward,
+}
+
+/// An undoable group of edits (e.g., typing a word, multi-cursor edit, or Replace All).
+#[derive(Debug, Clone)]
+pub struct Transaction {
+    #[allow(dead_code)]
+    pub id: u64,
+    pub ops: Vec<EditOp>,
+    pub before: SelectionSet,
+    pub after: SelectionSet,
+    pub merge_kind: Option<MergeKind>,
+    pub timestamp: Instant,
+}
+
+/// Unlimited transactional Undo/Redo stack with exact clean/dirty save-point tracking
+/// (including non-blocking background saves while the user continues typing).
+#[derive(Debug, Clone)]
+pub struct UndoHistory {
+    undo_stack: Vec<Transaction>,
+    redo_stack: Vec<Transaction>,
+    /// Monotonic state ID (`0` = initial clean state, otherwise `Transaction.id` at top of `undo_stack`)
+    /// corresponding to the last completed save on disk. `None` if marked permanently dirty.
+    save_state_id: Option<u64>,
+    /// State ID currently being written to disk by an in-flight background save.
+    /// Prevents coalescing subsequent keystrokes into the state being saved.
+    pending_save_state_id: Option<u64>,
+    next_tx_id: u64,
+    coalesce_window: Duration,
+}
+
+impl Default for UndoHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UndoHistory {
+    pub fn new() -> Self {
+        Self {
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            save_state_id: Some(0),
+            pending_save_state_id: None,
+            next_tx_id: 1,
+            coalesce_window: Duration::from_millis(650),
+        }
+    }
+
+    pub fn current_state_id(&self) -> u64 {
+        self.undo_stack.last().map(|tx| tx.id).unwrap_or(0)
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.save_state_id != Some(self.current_state_id())
+    }
+
+    pub fn mark_saved(&mut self) {
+        let cur = self.current_state_id();
+        self.save_state_id = Some(cur);
+        if self.pending_save_state_id == Some(cur) {
+            self.pending_save_state_id = None;
+        }
+    }
+
+    /// Snapshot current state ID for an asynchronous save in flight.
+    pub fn begin_async_save(&mut self) -> u64 {
+        let cur = self.current_state_id();
+        self.pending_save_state_id = Some(cur);
+        cur
+    }
+
+    /// Mark a completed asynchronous save at `saved_state_id` (accurate even if the user kept typing).
+    pub fn complete_async_save(&mut self, saved_state_id: u64) {
+        self.save_state_id = Some(saved_state_id);
+        if self.pending_save_state_id == Some(saved_state_id) {
+            self.pending_save_state_id = None;
+        }
+    }
+
+    pub fn clear_pending_async_save(&mut self, saved_state_id: u64) {
+        if self.pending_save_state_id == Some(saved_state_id) {
+            self.pending_save_state_id = None;
+        }
+    }
+
+    pub fn mark_dirty_always(&mut self) {
+        self.save_state_id = None;
+    }
+
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.save_state_id = Some(0);
+        self.pending_save_state_id = None;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Record a transaction that has ALREADY been applied to the buffer.
+    pub fn push(&mut self, mut tx: Transaction) {
+        if tx.ops.is_empty() {
+            return;
+        }
+        self.redo_stack.clear();
+
+        // Try coalescing rapid single-cursor character inserts / overwrites / backspaces
+        // (never coalesce across a completed or in-flight save point so Ctrl+S stays an exact undo stop)
+        let cur_id = self.current_state_id();
+        let at_save_point =
+            self.save_state_id == Some(cur_id) || self.pending_save_state_id == Some(cur_id);
+        if !at_save_point {
+            if let (Some(new_kind), Some(last)) = (tx.merge_kind, self.undo_stack.last_mut()) {
+                if last.merge_kind == Some(new_kind)
+                    && tx.timestamp.duration_since(last.timestamp) <= self.coalesce_window
+                    && tx.ops.len() == 1
+                    && last.ops.len() == 1
+                {
+                    let new_op = &tx.ops[0];
+                    let last_op = &mut last.ops[0];
+                    let merged = match new_kind {
+                        MergeKind::InsertChar => {
+                            let last_end = last_op.start + last_op.inserted.chars().count();
+                            // Break typing groups on whitespace/newline boundaries
+                            let is_word_break = new_op.inserted.contains('\n');
+                            if new_op.removed.is_empty()
+                                && new_op.start == last_end
+                                && !is_word_break
+                            {
+                                last_op.inserted.push_str(&new_op.inserted);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        MergeKind::OverwriteChar => {
+                            let last_end = last_op.start + last_op.inserted.chars().count();
+                            let is_word_break =
+                                new_op.inserted.contains('\n') || new_op.removed.contains('\n');
+                            if new_op.start == last_end && !is_word_break {
+                                last_op.removed.push_str(&new_op.removed);
+                                last_op.inserted.push_str(&new_op.inserted);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        MergeKind::DeleteBack => {
+                            let new_end = new_op.start + new_op.removed.chars().count();
+                            if new_op.inserted.is_empty()
+                                && last_op.inserted.is_empty()
+                                && new_end == last_op.start
+                            {
+                                last_op.start = new_op.start;
+                                last_op.removed.insert_str(0, &new_op.removed);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        MergeKind::DeleteForward => {
+                            if new_op.inserted.is_empty()
+                                && last_op.inserted.is_empty()
+                                && new_op.start == last_op.start
+                            {
+                                last_op.removed.push_str(&new_op.removed);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+
+                    if merged {
+                        last.id = self.next_tx_id;
+                        self.next_tx_id += 1;
+                        last.after = tx.after;
+                        last.timestamp = tx.timestamp;
+                        return;
+                    }
+                }
+            }
+        }
+
+        tx.id = self.next_tx_id;
+        self.next_tx_id += 1;
+        self.undo_stack.push(tx);
+    }
+
+    /// Undo the latest transaction, mutating `buffer` and returning the restored `SelectionSet`.
+    pub fn undo(&mut self, buffer: &mut TextBuffer) -> Option<SelectionSet> {
+        let tx = self.undo_stack.pop()?;
+        for op in tx.ops.iter().rev() {
+            let ins_len = op.inserted.chars().count();
+            if ins_len > 0 {
+                buffer.remove(op.start, op.start + ins_len);
+            }
+            if !op.removed.is_empty() {
+                buffer.insert(op.start, &op.removed);
+            }
+        }
+        let restored = tx.before.clone();
+        self.redo_stack.push(tx);
+        Some(restored)
+    }
+
+    /// Redo the latest undone transaction, mutating `buffer` and returning the restored `SelectionSet`.
+    pub fn redo(&mut self, buffer: &mut TextBuffer) -> Option<SelectionSet> {
+        let tx = self.redo_stack.pop()?;
+        for op in &tx.ops {
+            let rem_len = op.removed.chars().count();
+            if rem_len > 0 {
+                buffer.remove(op.start, op.start + rem_len);
+            }
+            if !op.inserted.is_empty() {
+                buffer.insert(op.start, &op.inserted);
+            }
+        }
+        let restored = tx.after.clone();
+        self.undo_stack.push(tx);
+        Some(restored)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_undo_redo_and_save_point() {
+        let mut buf = TextBuffer::from_str("hello");
+        let mut hist = UndoHistory::new();
+        assert!(!hist.is_dirty());
+
+        buf.insert(5, " world");
+        hist.push(Transaction {
+            id: 0,
+            ops: vec![EditOp {
+                start: 5,
+                removed: String::new(),
+                inserted: " world".into(),
+            }],
+            before: SelectionSet::single(5),
+            after: SelectionSet::single(11),
+            merge_kind: None,
+            timestamp: Instant::now(),
+        });
+        assert!(hist.is_dirty());
+        assert_eq!(buf.to_string_full(), "hello world");
+
+        hist.mark_saved();
+        assert!(!hist.is_dirty());
+
+        hist.undo(&mut buf);
+        assert_eq!(buf.to_string_full(), "hello");
+        assert!(hist.is_dirty());
+
+        hist.redo(&mut buf);
+        assert_eq!(buf.to_string_full(), "hello world");
+        assert!(!hist.is_dirty());
+    }
+}

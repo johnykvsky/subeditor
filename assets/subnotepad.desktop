@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=subnotepad
+GenericName=Text Editor
+Comment=Fast, lightweight Sublime Text / Notepad++ inspired text editor
+Exec=subnotepad %F
+Terminal=false
+Categories=Utility;TextEditor;Development;
+MimeType=text/plain;text/markdown;application/json;application/xml;text/x-rust;text/x-python;text/x-csrc;text/x-c++src;text/x-shellscript;text/x-log;
+StartupNotify=true
+StartupWMClass=subnotepad
+Icon=subnotepad
+Keywords=Text;Editor;Plaintext;Notepad;Sublime;

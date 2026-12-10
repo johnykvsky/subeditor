@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/editor-core",
+    "crates/editor-app",
+]
+
+[workspace.package]
+version = "0.0.2"
+edition = "2021"
+license = "MIT"
+
+[workspace.lints.clippy]
+# Rendering and worker-spawn functions take their context explicitly
+too_many_arguments = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,1720 @@
+mod canvas;
+mod ipc;
+mod layout;
+mod menu;
+mod renderer;
+
+use std::io::Read;
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use arboard::Clipboard;
+use clap::Parser;
+use editor_core::{
+    config::{config_dir, user_keymap_path, user_settings_path},
+    AsyncEvent, AsyncSink, Command, ConfirmChoice, CursorMove, Document, EditorState, FindFocus,
+    IpcOpenRequest, KeyStroke, PaletteMode, Selection, SelectionSet, UiRequest,
+};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use softbuffer::{Context, Surface};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{CursorIcon, UserAttentionType, Window, WindowId};
+
+use crate::canvas::{Canvas, TextEngine};
+use crate::ipc::IpcServerGuard;
+use crate::layout::{FindButtonId, StatusPillId, UiLayout};
+use crate::menu::{execute_menu_action, MenuAction, MenuEntry, MenuState};
+
+const APP_TITLE: &str = concat!("subnotepad ", env!("CARGO_PKG_VERSION"));
+
+/// 64×64 RGBA window icon, generated from the SVG by `make icons`.
+const APP_ICON_RGBA: &[u8] = include_bytes!("icon-64.rgba");
+const APP_ICON_SIZE: u32 = 64;
+const _: () = assert!(APP_ICON_RGBA.len() == (APP_ICON_SIZE * APP_ICON_SIZE * 4) as usize);
+
+/// Window icon for X11 / Windows. Wayland ignores it and resolves the icon
+/// from the `.desktop` file matching the app id instead.
+fn app_icon() -> Option<winit::window::Icon> {
+    winit::window::Icon::from_rgba(APP_ICON_RGBA.to_vec(), APP_ICON_SIZE, APP_ICON_SIZE).ok()
+}
+
+/// Sets the Wayland app id / X11 WM_CLASS to `subnotepad` so desktops match the
+/// window to `subnotepad.desktop` (and therefore to its icon).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn with_app_id(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
+    use winit::platform::wayland::WindowAttributesExtWayland;
+    use winit::platform::x11::WindowAttributesExtX11;
+    let attrs = WindowAttributesExtWayland::with_name(attrs, "subnotepad", "subnotepad");
+    WindowAttributesExtX11::with_name(attrs, "subnotepad", "subnotepad")
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn with_app_id(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
+    attrs
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "subnotepad",
+    version,
+    about = "Fast, lightweight Sublime/Notepad++ inspired editor in Rust"
+)]
+struct CliArgs {
+    /// Open a new standalone window instead of reusing an existing subnotepad instance
+    #[arg(short = 'n', long = "new-window")]
+    new_window: bool,
+
+    /// Wait for the opened tab(s) to be closed before returning (for $EDITOR / git commit)
+    #[arg(short = 'w', long = "wait")]
+    wait: bool,
+
+    /// Files to open (supports file:line, file:line:col, and '-' to read from stdin)
+    files: Vec<String>,
+}
+
+fn resolve_abs_path(p: PathBuf) -> PathBuf {
+    if p.is_absolute() {
+        p
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(p)
+    } else {
+        p
+    }
+}
+
+fn parse_file_arg(raw: &str) -> (PathBuf, Option<usize>, Option<usize>) {
+    let p = PathBuf::from(raw);
+    if p.exists() {
+        return (resolve_abs_path(p), None, None);
+    }
+    // Try parsing file:line:col or file:line from right
+    let parts: Vec<&str> = raw.rsplitn(3, ':').collect();
+    if parts.len() == 3 {
+        if let (Ok(col), Ok(line)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>()) {
+            return (
+                resolve_abs_path(PathBuf::from(parts[2])),
+                Some(line),
+                Some(col),
+            );
+        }
+    }
+    if parts.len() >= 2 {
+        let mut r = raw.rsplitn(2, ':');
+        let last = r.next().unwrap_or("");
+        let rest = r.next().unwrap_or("");
+        if let Ok(line) = last.parse::<usize>() {
+            if !rest.is_empty() {
+                return (resolve_abs_path(PathBuf::from(rest)), Some(line), None);
+            }
+        }
+    }
+    (resolve_abs_path(p), None, None)
+}
+
+enum AppEvent {
+    ConfigChanged,
+    IpcOpen(IpcOpenRequest, Option<Arc<dyn Send + Sync>>),
+    Async(AsyncEvent),
+}
+
+enum DragMode {
+    None,
+    TextSelection,
+    ColumnSelection {
+        anchor_line: usize,
+        anchor_col: usize,
+    },
+    Scrollbar {
+        grab_offset_y: f32,
+    },
+    TabReorder {
+        from_idx: usize,
+    },
+}
+
+struct EditorApp {
+    state: EditorState,
+    window: Option<Rc<Window>>,
+    surface: Option<Surface<Rc<Window>, Rc<Window>>>,
+    text_engine: TextEngine,
+    menu_state: MenuState,
+    layout: UiLayout,
+    modifiers: ModifiersState,
+    mouse_pos: (f32, f32),
+    drag: DragMode,
+    last_click_time: Instant,
+    last_click_pos: (f32, f32),
+    click_count: u8,
+    caret_visible: bool,
+    find_has_focus: bool,
+    pending_scroll_to_cursor: bool,
+    last_caret_toggle: Instant,
+    last_ext_check: Instant,
+    clipboard: Option<Clipboard>,
+    exit_when_waited_closed: bool,
+    _ipc_guard: Option<IpcServerGuard>,
+    _watcher: Option<RecommendedWatcher>,
+}
+
+impl EditorApp {
+    fn new(
+        initial_req: IpcOpenRequest,
+        is_primary_instance: bool,
+        proxy: EventLoopProxy<AppEvent>,
+    ) -> Self {
+        let has_cli_targets = !initial_req.files.is_empty();
+        let cold_wait = initial_req.wait;
+        let mut state = EditorState::new_with_options(&[], is_primary_instance);
+
+        // Non-blocking background load / save / search results wake the event loop via this sink
+        let sink_proxy = std::sync::Mutex::new(proxy.clone());
+        let async_sink: AsyncSink = Arc::new(move |ev| {
+            if let Ok(p) = sink_proxy.lock() {
+                let _ = p.send_event(AppEvent::Async(ev));
+            }
+        });
+        state.set_async_sink(async_sink);
+        state.persists_session = is_primary_instance;
+        let initial_wait_tok: Option<Arc<dyn Send + Sync>> =
+            if cold_wait { Some(Arc::new(())) } else { None };
+        if !initial_req.files.is_empty() || initial_req.stdin_bytes.is_some() {
+            state.apply_ipc_request_with_wait(initial_req, initial_wait_tok);
+        } else if let Some(tok) = initial_wait_tok {
+            state.attach_wait_token_to_active(tok);
+        }
+
+        let ipc_guard = if is_primary_instance {
+            let ipc_proxy = proxy.clone();
+            Some(ipc::start_ipc_server(move |req, wait_tok| {
+                let _ = ipc_proxy.send_event(AppEvent::IpcOpen(req, wait_tok));
+            }))
+        } else {
+            None
+        };
+
+        // Watch config directory for live JSON hot-reload
+        let mut watcher = notify::recommended_watcher(move |res: Result<Event, _>| {
+            if let Ok(ev) = res {
+                let s_path = user_settings_path();
+                let k_path = user_keymap_path();
+                if ev.paths.iter().any(|p| p == &s_path || p == &k_path) {
+                    let _ = proxy.send_event(AppEvent::ConfigChanged);
+                }
+            }
+        })
+        .ok();
+        if let Some(ref mut w) = watcher {
+            let _ = w.watch(&config_dir(), RecursiveMode::NonRecursive);
+        }
+
+        Self {
+            state,
+            window: None,
+            surface: None,
+            text_engine: TextEngine::new(),
+            menu_state: MenuState::default(),
+            layout: UiLayout::default(),
+            modifiers: ModifiersState::empty(),
+            mouse_pos: (0.0, 0.0),
+            drag: DragMode::None,
+            last_click_time: Instant::now(),
+            last_click_pos: (0.0, 0.0),
+            click_count: 0,
+            caret_visible: true,
+            find_has_focus: false,
+            pending_scroll_to_cursor: has_cli_targets,
+            last_caret_toggle: Instant::now(),
+            last_ext_check: Instant::now(),
+            clipboard: Clipboard::new().ok(),
+            exit_when_waited_closed: cold_wait,
+            _ipc_guard: ipc_guard,
+            _watcher: watcher,
+        }
+    }
+
+    fn check_auto_exit_after_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.exit_when_waited_closed
+            && !self.state.has_any_waited_tabs()
+            && self.state.confirm_close.is_none()
+            && self.state.can_exit_without_prompt()
+        {
+            self.save_session_and_exit(event_loop);
+        }
+    }
+
+    /// Exit once the session is safely written. If writing fails, stay open; the next quit
+    /// attempt prompts to save each unsaved file.
+    fn save_session_and_exit(&mut self, event_loop: &ActiveEventLoop) {
+        match self.state.save_session() {
+            Err(e) if !self.state.can_exit_without_prompt() => {
+                self.exit_when_waited_closed = false;
+                self.state.set_status(e);
+                self.request_redraw();
+            }
+            _ => event_loop.exit(),
+        }
+    }
+
+    fn reset_caret_blink(&mut self) {
+        self.caret_visible = true;
+        self.last_caret_toggle = Instant::now();
+    }
+
+    fn update_title(&self) {
+        if let Some(ref win) = self.window {
+            let title = format_window_title(self.state.active_doc());
+            win.set_title(&title);
+        }
+    }
+
+    fn request_redraw(&self) {
+        if let Some(ref win) = self.window {
+            win.request_redraw();
+        }
+    }
+
+    fn handle_ui_request(&mut self, req: UiRequest, event_loop: &ActiveEventLoop) {
+        match req {
+            UiRequest::None => {}
+            UiRequest::OpenFileDialog => {
+                if let Some(files) = rfd::FileDialog::new().pick_files() {
+                    for f in files {
+                        self.state.open_file(f);
+                    }
+                    self.update_title();
+                }
+            }
+            UiRequest::SaveAsDialog => {
+                let mut dlg = rfd::FileDialog::new();
+                if let Some(ref p) = self.state.active_doc().file_path {
+                    if let Some(parent) = p.parent() {
+                        dlg = dlg.set_directory(parent);
+                    }
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        dlg = dlg.set_file_name(name);
+                    }
+                }
+                if let Some(path) = dlg.save_file() {
+                    let next_req = self.state.finish_save_as(path);
+                    self.update_title();
+                    if next_req != UiRequest::None {
+                        self.handle_ui_request(next_req, event_loop);
+                    }
+                } else {
+                    self.state.cancel_pending_save_as();
+                }
+            }
+            UiRequest::CopyToClipboard(text) => {
+                if let Some(ref mut cb) = self.clipboard {
+                    let _ = cb.set_text(text);
+                }
+            }
+            UiRequest::PasteFromClipboard => {
+                if let Some(ref mut cb) = self.clipboard {
+                    if let Ok(text) = cb.get_text() {
+                        if self.state.palette.visible {
+                            self.state.palette.input.insert(&text.replace('\n', " "));
+                            self.state.rebuild_palette_items();
+                        } else if self.state.find.visible && self.is_find_focused() {
+                            self.state.find.active_input_mut().insert(&text);
+                            self.state.find.invalidate();
+                            self.state.refresh_find_matches();
+                        } else {
+                            self.state.active_doc_mut().paste_text(&text);
+                            self.state.find.invalidate();
+                            self.layout.ensure_cursor_visible(&mut self.state);
+                        }
+                    }
+                }
+            }
+            UiRequest::OpenFolderInFileManager(dir) => {
+                #[cfg(target_os = "macos")]
+                let opener = "open";
+                #[cfg(not(target_os = "macos"))]
+                let opener = "xdg-open";
+                let _ = std::process::Command::new(opener).arg(dir).spawn();
+            }
+            UiRequest::Quit => self.save_session_and_exit(event_loop),
+        }
+    }
+
+    fn is_find_focused(&self) -> bool {
+        self.state.find.visible && self.find_has_focus && !self.state.palette.visible
+    }
+
+    fn handle_key(&mut self, logical_key: &Key, text: Option<&str>, event_loop: &ActiveEventLoop) {
+        self.reset_caret_blink();
+        if self.menu_state.has_any_popup() {
+            if matches!(logical_key, Key::Named(NamedKey::Escape)) {
+                self.menu_state.close();
+                self.request_redraw();
+                return;
+            }
+            self.menu_state.close();
+        }
+        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+        let shift = self.modifiers.shift_key();
+        let alt = self.modifiers.alt_key();
+
+        // 0. Unsaved Changes confirmation modal active
+        if self.state.confirm_close.is_some() {
+            let mut choice = None;
+            match logical_key {
+                Key::Named(NamedKey::Escape) => choice = Some(ConfirmChoice::Cancel),
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some(ref mut dlg) = self.state.confirm_close {
+                        dlg.selected_btn = if dlg.selected_btn == 0 {
+                            2
+                        } else {
+                            dlg.selected_btn - 1
+                        };
+                    }
+                }
+                Key::Named(NamedKey::ArrowRight) | Key::Named(NamedKey::Tab) => {
+                    if let Some(ref mut dlg) = self.state.confirm_close {
+                        dlg.selected_btn =
+                            if shift && matches!(logical_key, Key::Named(NamedKey::Tab)) {
+                                if dlg.selected_btn == 0 {
+                                    2
+                                } else {
+                                    dlg.selected_btn - 1
+                                }
+                            } else {
+                                (dlg.selected_btn + 1) % 3
+                            };
+                    }
+                }
+                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                    if let Some(ref dlg) = self.state.confirm_close {
+                        choice = Some(match dlg.selected_btn {
+                            0 => ConfirmChoice::Save,
+                            1 => ConfirmChoice::DontSave,
+                            _ => ConfirmChoice::Cancel,
+                        });
+                    }
+                }
+                Key::Character(c) if !ctrl && !alt => {
+                    if c.eq_ignore_ascii_case("s") || c.eq_ignore_ascii_case("y") {
+                        choice = Some(ConfirmChoice::Save);
+                    } else if c.eq_ignore_ascii_case("d") || c.eq_ignore_ascii_case("n") {
+                        choice = Some(ConfirmChoice::DontSave);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(ch) = choice {
+                let req = self.state.resolve_confirm_close(ch);
+                self.handle_ui_request(req, event_loop);
+                self.update_title();
+                self.check_auto_exit_after_wait(event_loop);
+            }
+            self.request_redraw();
+            return;
+        }
+
+        // 1. Command Palette active
+        if self.state.palette.visible {
+            match logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.state.palette.visible = false;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let req = self.state.confirm_palette();
+                    self.handle_ui_request(req, event_loop);
+                    self.layout.ensure_cursor_visible(&mut self.state);
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    if self.state.palette.selected > 0 {
+                        self.state.palette.selected -= 1;
+                        if self.state.palette.selected < self.state.palette.scroll {
+                            self.state.palette.scroll = self.state.palette.selected;
+                        }
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    if self.state.palette.selected + 1 < self.state.palette.items.len() {
+                        self.state.palette.selected += 1;
+                        if self.state.palette.selected >= self.state.palette.scroll + 12 {
+                            self.state.palette.scroll = self.state.palette.selected - 11;
+                        }
+                    }
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.state.palette.input.backspace();
+                    self.state.rebuild_palette_items();
+                }
+                Key::Named(NamedKey::Delete) => {
+                    self.state.palette.input.delete();
+                    self.state.rebuild_palette_items();
+                }
+                Key::Named(NamedKey::ArrowLeft) => self.state.palette.input.move_left(shift),
+                Key::Named(NamedKey::ArrowRight) => self.state.palette.input.move_right(shift),
+                Key::Named(NamedKey::Home) => self.state.palette.input.move_home(shift),
+                Key::Named(NamedKey::End) => self.state.palette.input.move_end(shift),
+                Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => {
+                    self.state.palette.input.select_all();
+                }
+                Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
+                    self.handle_ui_request(UiRequest::PasteFromClipboard, event_loop);
+                }
+                _ => {
+                    if !ctrl && !alt {
+                        if let Some(t) = text {
+                            if !t.chars().any(|c| c.is_control()) {
+                                self.state.palette.input.insert(t);
+                                self.state.rebuild_palette_items();
+                            }
+                        }
+                    }
+                }
+            }
+            self.update_title();
+            self.request_redraw();
+            return;
+        }
+
+        // Handle Escape on active Find bar or Multi-Cursor before global Keymap (where Esc = Quit)
+        if !ctrl && !alt && !shift && matches!(logical_key, Key::Named(NamedKey::Escape)) {
+            if self.state.find.visible {
+                self.state.find.visible = false;
+                self.find_has_focus = false;
+                self.request_redraw();
+                return;
+            }
+            if self.state.active_doc().selections.is_multi() {
+                self.state.active_doc_mut().selections.collapse_to_primary();
+                self.request_redraw();
+                return;
+            }
+        }
+
+        // 2. Check global Keymap (including two-key chords)
+        if let Some(ks) = key_to_stroke(logical_key, ctrl, alt, shift) {
+            if let Some(first) = self.state.pending_chord.take() {
+                if let Some(cmd) = self.state.keymap.lookup_chord(&first, &ks) {
+                    let req = self.state.execute_command(cmd);
+                    if matches!(cmd, Command::OpenFind | Command::OpenReplace) {
+                        self.find_has_focus = true;
+                    }
+                    self.handle_ui_request(req, event_loop);
+                    self.layout.ensure_cursor_visible(&mut self.state);
+                    self.update_title();
+                    self.request_redraw();
+                    return;
+                }
+            }
+            if self.state.keymap.is_chord_prefix(&ks) {
+                self.state.pending_chord = Some(ks);
+                self.state.set_status("Chord prefix active...");
+                self.request_redraw();
+                return;
+            }
+            if let Some(cmd) = self.state.keymap.lookup_single(&ks) {
+                // Allow Ctrl+A / Ctrl+C / Ctrl+V / Ctrl+X inside Find panel inputs
+                let allow_in_find = matches!(
+                    cmd,
+                    Command::Copy | Command::Cut | Command::Paste | Command::SelectAll
+                );
+                if !(self.is_find_focused() && allow_in_find) {
+                    let req = self.state.execute_command(cmd);
+                    if matches!(cmd, Command::OpenFind | Command::OpenReplace) {
+                        self.find_has_focus = true;
+                    }
+                    self.handle_ui_request(req, event_loop);
+                    if !matches!(
+                        cmd,
+                        Command::OpenFind
+                            | Command::OpenReplace
+                            | Command::OpenCommandPalette
+                            | Command::OpenGoToLine
+                            | Command::ToggleOverwrite
+                    ) {
+                        self.layout.ensure_cursor_visible(&mut self.state);
+                    }
+                    self.update_title();
+                    self.check_auto_exit_after_wait(event_loop);
+                    self.request_redraw();
+                    return;
+                }
+            }
+        }
+
+        // 3. Find / Replace Panel input handling
+        if self.is_find_focused() {
+            match logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.state.find.visible = false;
+                    self.find_has_focus = false;
+                }
+                Key::Named(NamedKey::Tab) => {
+                    if self.state.find.show_replace {
+                        self.state.find.focus = match self.state.find.focus {
+                            FindFocus::FindInput => FindFocus::ReplaceInput,
+                            FindFocus::ReplaceInput => FindFocus::FindInput,
+                        };
+                    }
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if shift && !ctrl && !alt {
+                        // Shift+Enter inserts a literal newline in multi-line Find/Replace,
+                        // OR if Find input is focused and empty/non-newline mode?
+                        // Sublime uses Ctrl+Enter for newline and Shift+Enter for Find Prev,
+                        // AND user asked for Shift+Enter newline; let's support Shift+Enter for newline
+                        // and Shift+F3 / Prev button for Find Prev!
+                        self.state.find.active_input_mut().insert("\n");
+                        self.state.find.invalidate();
+                        self.state.refresh_find_matches();
+                    } else if alt && !ctrl {
+                        // Alt+Enter = Find All (multi-cursor!)
+                        self.state.find_all_to_cursors();
+                        self.layout.ensure_cursor_visible(&mut self.state);
+                    } else if self.state.find.focus == FindFocus::ReplaceInput {
+                        self.state.replace_one();
+                        self.layout.ensure_cursor_visible(&mut self.state);
+                    } else {
+                        self.state.find_next();
+                        self.layout.ensure_cursor_visible(&mut self.state);
+                    }
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    self.state.find.history_up();
+                    self.state.find.invalidate();
+                    self.state.refresh_find_matches();
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    self.state.find.history_down();
+                    self.state.find.invalidate();
+                    self.state.refresh_find_matches();
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.state.find.active_input_mut().backspace();
+                    self.state.find.invalidate();
+                    self.state.refresh_find_matches();
+                }
+                Key::Named(NamedKey::Delete) => {
+                    self.state.find.active_input_mut().delete();
+                    self.state.find.invalidate();
+                    self.state.refresh_find_matches();
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    self.state.find.active_input_mut().move_left(shift);
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    self.state.find.active_input_mut().move_right(shift);
+                }
+                Key::Named(NamedKey::Home) => self.state.find.active_input_mut().move_home(shift),
+                Key::Named(NamedKey::End) => self.state.find.active_input_mut().move_end(shift),
+                Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => {
+                    self.state.find.active_input_mut().select_all();
+                }
+                Key::Character(c) if ctrl && c.eq_ignore_ascii_case("c") => {
+                    let s = self.state.find.active_input_mut().selected_text();
+                    if !s.is_empty() {
+                        self.handle_ui_request(UiRequest::CopyToClipboard(s), event_loop);
+                    }
+                }
+                Key::Character(c) if ctrl && c.eq_ignore_ascii_case("x") => {
+                    let s = self.state.find.active_input_mut().selected_text();
+                    if !s.is_empty() {
+                        self.state.find.active_input_mut().insert("");
+                        self.state.find.invalidate();
+                        self.state.refresh_find_matches();
+                        self.handle_ui_request(UiRequest::CopyToClipboard(s), event_loop);
+                    }
+                }
+                Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
+                    self.handle_ui_request(UiRequest::PasteFromClipboard, event_loop);
+                }
+                _ => {
+                    if !ctrl && !alt {
+                        if let Some(t) = text {
+                            if !t.chars().any(|c| c.is_control()) {
+                                self.state.find.active_input_mut().insert(t);
+                                self.state.find.invalidate();
+                                self.state.refresh_find_matches();
+                            }
+                        }
+                    }
+                }
+            }
+            self.request_redraw();
+            return;
+        }
+
+        // 4. Main Editor buffer editing & cursor navigation
+        let page_lines = self.layout.visible_lines_count().saturating_sub(2).max(5);
+        match logical_key {
+            Key::Named(NamedKey::Escape) => {
+                if self.state.active_doc().selections.is_multi() {
+                    self.state.active_doc_mut().selections.collapse_to_primary();
+                } else if self.state.find.visible {
+                    self.state.find.visible = false;
+                    self.find_has_focus = false;
+                } else {
+                    self.state.active_doc_mut().selections.collapse_to_primary();
+                }
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                if alt && shift {
+                    self.extend_column_cursor(0, -1);
+                } else {
+                    self.state.move_cursors(CursorMove::Left, shift, ctrl);
+                }
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if alt && shift {
+                    self.extend_column_cursor(0, 1);
+                } else {
+                    self.state.move_cursors(CursorMove::Right, shift, ctrl);
+                }
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                if alt && shift {
+                    self.extend_column_cursor(-1, 0);
+                } else {
+                    self.state.move_cursors(CursorMove::Up, shift, false);
+                }
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                if alt && shift {
+                    self.extend_column_cursor(1, 0);
+                } else {
+                    self.state.move_cursors(CursorMove::Down, shift, false);
+                }
+            }
+            Key::Named(NamedKey::Home) => {
+                let dir = if ctrl {
+                    CursorMove::DocStart
+                } else {
+                    CursorMove::Home
+                };
+                self.state.move_cursors(dir, shift, false);
+            }
+            Key::Named(NamedKey::End) => {
+                let dir = if ctrl {
+                    CursorMove::DocEnd
+                } else {
+                    CursorMove::End
+                };
+                self.state.move_cursors(dir, shift, false);
+            }
+            Key::Named(NamedKey::PageUp) => {
+                self.state
+                    .move_cursors(CursorMove::PageUp(page_lines), shift, false);
+            }
+            Key::Named(NamedKey::PageDown) => {
+                self.state
+                    .move_cursors(CursorMove::PageDown(page_lines), shift, false);
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.state.active_doc_mut().backspace(ctrl);
+                self.state.find.invalidate();
+            }
+            Key::Named(NamedKey::Delete) => {
+                self.state.active_doc_mut().delete_forward(ctrl);
+                self.state.find.invalidate();
+            }
+            Key::Named(NamedKey::Enter) => {
+                let auto = self.state.settings.auto_indent;
+                self.state.active_doc_mut().insert_newline(auto);
+                self.state.find.invalidate();
+            }
+            Key::Named(NamedKey::Tab) => {
+                if shift {
+                    self.state.active_doc_mut().unindent_lines();
+                } else {
+                    self.state.active_doc_mut().insert_tab();
+                }
+                self.state.find.invalidate();
+            }
+            _ => {
+                if !ctrl && !alt {
+                    if let Some(t) = text {
+                        if !t.is_empty() && !t.chars().any(|c| c.is_control()) {
+                            self.state.type_text(t);
+                            self.state.find.invalidate();
+                        }
+                    }
+                }
+            }
+        }
+
+        self.layout.ensure_cursor_visible(&mut self.state);
+        self.update_title();
+        self.check_auto_exit_after_wait(event_loop);
+        self.request_redraw();
+    }
+
+    fn extend_column_cursor(&mut self, dline: isize, dcol: isize) {
+        let doc = self.state.active_doc_mut();
+        let first = doc
+            .selections
+            .selections()
+            .first()
+            .copied()
+            .unwrap_or(Selection::caret(0));
+        let last = doc.selections.primary();
+        let (a_line, a_col) = doc.buffer.char_to_line_col(first.anchor);
+        let (h_line, h_col) = doc.buffer.char_to_line_col(last.head);
+        let new_line = (h_line as isize + dline)
+            .clamp(0, doc.buffer.len_lines().saturating_sub(1) as isize)
+            as usize;
+        let new_col = (h_col as isize + dcol).max(0) as usize;
+        doc.selections = SelectionSet::rectangular(&doc.buffer, a_line, a_col, new_line, new_col);
+    }
+
+    fn handle_mouse_press(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        self.reset_caret_blink();
+        let (mx, my) = self.mouse_pos;
+        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+        let shift = self.modifiers.shift_key();
+        let alt = self.modifiers.alt_key();
+
+        // 0a. Unsaved Changes confirmation modal click
+        if self.state.confirm_close.is_some() {
+            if button == MouseButton::Left {
+                let choices = [
+                    ConfirmChoice::Save,
+                    ConfirmChoice::DontSave,
+                    ConfirmChoice::Cancel,
+                ];
+                for (i, &rect) in self.layout.confirm_buttons.iter().enumerate() {
+                    if rect.contains(mx, my) {
+                        let req = self.state.resolve_confirm_close(choices[i]);
+                        self.handle_ui_request(req, event_loop);
+                        self.update_title();
+                        self.check_auto_exit_after_wait(event_loop);
+                        self.request_redraw();
+                        return;
+                    }
+                }
+                if !self.layout.confirm_box.contains(mx, my) {
+                    let req = self.state.resolve_confirm_close(ConfirmChoice::Cancel);
+                    self.handle_ui_request(req, event_loop);
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
+
+        // 0b. Right-click Tab Context Menu popup
+        if self.menu_state.tab_context.is_some() {
+            if button == MouseButton::Left && self.layout.tab_ctx_dropdown.contains(mx, my) {
+                for &(i, rect) in &self.layout.tab_ctx_item_rects {
+                    if rect.contains(mx, my) {
+                        if let Some(MenuEntry::Action { action, .. }) =
+                            self.layout.tab_ctx_entries.get(i).cloned()
+                        {
+                            self.menu_state.close();
+                            let req = execute_menu_action(&mut self.state, action);
+                            self.handle_ui_request(req, event_loop);
+                            self.update_title();
+                            self.check_auto_exit_after_wait(event_loop);
+                            self.request_redraw();
+                        }
+                        return;
+                    }
+                }
+                return;
+            }
+            self.menu_state.close();
+            if button != MouseButton::Right {
+                self.request_redraw();
+                return;
+            }
+        }
+
+        // 0. Menu Bar & Open Dropdowns / Submenus
+        if self.menu_state.is_open() {
+            // Check cascading submenu items first
+            if let (Some(top_idx), Some(sub_idx)) =
+                (self.menu_state.open_top, self.menu_state.open_submenu)
+            {
+                if self.layout.submenu_dropdown.contains(mx, my) {
+                    for &(si, rect) in &self.layout.submenu_item_rects {
+                        if rect.contains(mx, my) {
+                            let chosen = self
+                                .layout
+                                .menus
+                                .get(top_idx)
+                                .and_then(|t| t.items.get(sub_idx))
+                                .and_then(|e| match e {
+                                    MenuEntry::Submenu { items, .. } => items.get(si),
+                                    _ => None,
+                                })
+                                .and_then(|e| match e {
+                                    MenuEntry::Action { action, .. } => Some(action.clone()),
+                                    _ => None,
+                                });
+                            if let Some(action) = chosen {
+                                self.menu_state.close();
+                                let focus_find = matches!(
+                                    action,
+                                    MenuAction::Command(Command::OpenFind | Command::OpenReplace)
+                                );
+                                let req = execute_menu_action(&mut self.state, action);
+                                if focus_find {
+                                    self.find_has_focus = true;
+                                }
+                                self.handle_ui_request(req, event_loop);
+                                self.layout.ensure_cursor_visible(&mut self.state);
+                                self.update_title();
+                                self.request_redraw();
+                            }
+                            return;
+                        }
+                    }
+                    return;
+                }
+            }
+
+            // Check main dropdown items
+            if let Some(top_idx) = self.menu_state.open_top {
+                if self.layout.menu_dropdown.contains(mx, my) {
+                    for &(i, rect) in &self.layout.menu_item_rects {
+                        if rect.contains(mx, my) {
+                            let entry = self
+                                .layout
+                                .menus
+                                .get(top_idx)
+                                .and_then(|t| t.items.get(i))
+                                .cloned();
+                            match entry {
+                                Some(MenuEntry::Action { action, .. }) => {
+                                    self.menu_state.close();
+                                    let focus_find = matches!(
+                                        action,
+                                        MenuAction::Command(
+                                            Command::OpenFind | Command::OpenReplace
+                                        )
+                                    );
+                                    let req = execute_menu_action(&mut self.state, action);
+                                    if focus_find {
+                                        self.find_has_focus = true;
+                                    }
+                                    self.handle_ui_request(req, event_loop);
+                                    self.layout.ensure_cursor_visible(&mut self.state);
+                                    self.update_title();
+                                    self.check_auto_exit_after_wait(event_loop);
+                                    self.request_redraw();
+                                }
+                                Some(MenuEntry::Submenu { .. }) => {
+                                    self.menu_state.open_submenu = Some(i);
+                                    self.request_redraw();
+                                }
+                                _ => {}
+                            }
+                            return;
+                        }
+                    }
+                    return;
+                }
+            }
+
+            // Clicking top menu bar while open: toggle or switch
+            if self.layout.menu_bar.contains(mx, my) {
+                for &(idx, rect) in &self.layout.menu_top_rects {
+                    if rect.contains(mx, my) {
+                        if self.menu_state.open_top == Some(idx) {
+                            self.menu_state.close();
+                        } else {
+                            self.menu_state.open_top = Some(idx);
+                            self.menu_state.open_submenu = None;
+                        }
+                        self.request_redraw();
+                        return;
+                    }
+                }
+                self.menu_state.close();
+                self.request_redraw();
+                return;
+            }
+
+            // Clicked outside open menu -> close and consume click
+            self.menu_state.close();
+            self.request_redraw();
+            return;
+        }
+
+        // Top menu bar click when closed
+        if self.layout.menu_bar.contains(mx, my) {
+            if button == MouseButton::Left {
+                for &(idx, rect) in &self.layout.menu_top_rects {
+                    if rect.contains(mx, my) {
+                        self.state.palette.visible = false;
+                        self.menu_state.open_top = Some(idx);
+                        self.menu_state.open_submenu = None;
+                        self.request_redraw();
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        // 1. Command Palette click
+        if self.state.palette.visible {
+            if !self.layout.palette_box.contains(mx, my) {
+                self.state.palette.visible = false;
+                self.request_redraw();
+                return;
+            }
+            for &(idx, rect) in &self.layout.palette_items {
+                if rect.contains(mx, my) {
+                    self.state.palette.selected = idx;
+                    let req = self.state.confirm_palette();
+                    self.handle_ui_request(req, event_loop);
+                    self.layout.ensure_cursor_visible(&mut self.state);
+                    self.update_title();
+                    self.request_redraw();
+                    return;
+                }
+            }
+            return;
+        }
+
+        // 2. Tab bar clicks
+        if self.layout.tab_bar.contains(mx, my) {
+            if button == MouseButton::Left && self.layout.new_tab_btn.contains(mx, my) {
+                self.state.new_tab();
+                self.update_title();
+                self.request_redraw();
+                return;
+            }
+            for &(idx, tab_r, close_r) in &self.layout.tab_rects {
+                if tab_r.contains(mx, my) {
+                    if button == MouseButton::Right {
+                        self.state.palette.visible = false;
+                        self.menu_state.open_top = None;
+                        self.menu_state.open_submenu = None;
+                        self.menu_state.tab_context = Some((idx, mx as i32, tab_r.bottom()));
+                    } else if button == MouseButton::Middle
+                        || (button == MouseButton::Left
+                            && close_r.contains(mx, my)
+                            && !self.state.documents[idx].pinned)
+                    {
+                        self.state.close_tab(idx);
+                        self.check_auto_exit_after_wait(event_loop);
+                    } else if button == MouseButton::Left {
+                        self.state.select_tab(idx);
+                        self.drag = DragMode::TabReorder { from_idx: idx };
+                    }
+                    self.update_title();
+                    self.request_redraw();
+                    return;
+                }
+            }
+            // Double-click empty tab bar area opens a new tab
+            if button == MouseButton::Left {
+                let now = Instant::now();
+                if now.duration_since(self.last_click_time) < Duration::from_millis(400) {
+                    self.state.new_tab();
+                    self.update_title();
+                }
+                self.last_click_time = now;
+                self.request_redraw();
+            }
+            return;
+        }
+
+        // 3. Status bar pill clicks
+        if self.layout.status_bar.contains(mx, my) {
+            for &(id, rect) in &self.layout.status_pills {
+                if rect.contains(mx, my) {
+                    match id {
+                        StatusPillId::Encoding => {
+                            if button == MouseButton::Right {
+                                self.state.open_palette(PaletteMode::SaveEncoding);
+                            } else {
+                                self.state.open_palette(PaletteMode::ReopenEncoding);
+                            }
+                        }
+                        StatusPillId::LineEnding => {
+                            self.state.open_palette(PaletteMode::LineEnding);
+                        }
+                        StatusPillId::Syntax => {
+                            self.state.open_palette(PaletteMode::Syntax);
+                        }
+                        StatusPillId::InputMode => {
+                            self.state.execute_command(Command::ToggleOverwrite);
+                        }
+                        StatusPillId::Indent => {
+                            let doc = self.state.active_doc_mut();
+                            doc.insert_spaces = !doc.insert_spaces;
+                            let msg = if doc.insert_spaces {
+                                format!("Indent using Spaces ({})", doc.tab_size)
+                            } else {
+                                format!("Indent using Tabs ({})", doc.tab_size)
+                            };
+                            self.state.set_status(msg);
+                        }
+                    }
+                    self.request_redraw();
+                    return;
+                }
+            }
+            return;
+        }
+
+        // 4. Find/Replace panel clicks
+        if self.state.find.visible && self.layout.find_panel.contains(mx, my) {
+            if button != MouseButton::Left {
+                return;
+            }
+            if self.layout.find_input.contains(mx, my) {
+                self.state.find.focus = FindFocus::FindInput;
+                self.find_has_focus = true;
+                self.request_redraw();
+                return;
+            }
+            if self.state.find.show_replace && self.layout.replace_input.contains(mx, my) {
+                self.state.find.focus = FindFocus::ReplaceInput;
+                self.find_has_focus = true;
+                self.request_redraw();
+                return;
+            }
+            for &(id, rect) in &self.layout.find_buttons {
+                if rect.contains(mx, my) {
+                    match id {
+                        FindButtonId::ToggleRegex => {
+                            self.state.find.options.regex = !self.state.find.options.regex;
+                            self.state.find.invalidate();
+                            self.state.refresh_find_matches();
+                        }
+                        FindButtonId::ToggleCase => {
+                            self.state.find.options.case_sensitive =
+                                !self.state.find.options.case_sensitive;
+                            self.state.find.invalidate();
+                            self.state.refresh_find_matches();
+                        }
+                        FindButtonId::ToggleWholeWord => {
+                            self.state.find.options.whole_word =
+                                !self.state.find.options.whole_word;
+                            self.state.find.invalidate();
+                            self.state.refresh_find_matches();
+                        }
+                        FindButtonId::ToggleWrap => {
+                            self.state.find.options.wrap_around =
+                                !self.state.find.options.wrap_around;
+                        }
+                        FindButtonId::ToggleInSelection => {
+                            self.state.toggle_in_selection();
+                        }
+                        FindButtonId::TogglePreserveCase => {
+                            self.state.find.options.preserve_case =
+                                !self.state.find.options.preserve_case;
+                        }
+                        FindButtonId::FindPrev => {
+                            self.state.find_prev();
+                            self.layout.ensure_cursor_visible(&mut self.state);
+                        }
+                        FindButtonId::FindNext => {
+                            self.state.find_next();
+                            self.layout.ensure_cursor_visible(&mut self.state);
+                        }
+                        FindButtonId::FindAll => {
+                            self.state.find_all_to_cursors();
+                            self.layout.ensure_cursor_visible(&mut self.state);
+                        }
+                        FindButtonId::ReplaceOne => {
+                            self.state.replace_one();
+                            self.layout.ensure_cursor_visible(&mut self.state);
+                        }
+                        FindButtonId::ReplaceAll => {
+                            self.state.replace_all();
+                            self.layout.ensure_cursor_visible(&mut self.state);
+                        }
+                        FindButtonId::Close => {
+                            self.state.find.visible = false;
+                            self.find_has_focus = false;
+                        }
+                    }
+                    self.request_redraw();
+                    return;
+                }
+            }
+            return;
+        }
+
+        // 5. Vertical scrollbar click/drag
+        if button == MouseButton::Left && self.layout.vscroll_track.contains(mx, my) {
+            if self.layout.vscroll_thumb.contains(mx, my) {
+                self.drag = DragMode::Scrollbar {
+                    grab_offset_y: my - self.layout.vscroll_thumb.y as f32,
+                };
+            } else {
+                let ratio = ((my - self.layout.vscroll_track.y as f32)
+                    / self.layout.vscroll_track.h.max(1) as f32)
+                    .clamp(0.0, 1.0);
+                let max_s = self.layout.max_scroll_y(&self.state);
+                self.state.active_doc_mut().scroll_y = ratio * max_s;
+                self.drag = DragMode::Scrollbar {
+                    grab_offset_y: self.layout.vscroll_thumb.h as f32 * 0.5,
+                };
+            }
+            self.request_redraw();
+            return;
+        }
+
+        // 6. Editor viewport click (keeps Find bar visible non-modally, moves focus to editor)
+        if self.layout.editor.contains(mx, my) || self.layout.gutter.contains(mx, my) {
+            self.find_has_focus = false;
+
+            let (line, col) = self
+                .layout
+                .pixel_to_line_col(self.state.active_doc(), mx, my);
+            let pos = self.state.active_doc().buffer.line_col_to_char(line, col);
+
+            // Column / box selection via Alt+Left-drag or Middle-drag
+            if (button == MouseButton::Left && alt) || button == MouseButton::Middle {
+                self.state.active_doc_mut().selections = SelectionSet::single(pos);
+                self.drag = DragMode::ColumnSelection {
+                    anchor_line: line,
+                    anchor_col: col,
+                };
+                self.request_redraw();
+                return;
+            }
+
+            if button != MouseButton::Left {
+                return;
+            }
+
+            let now = Instant::now();
+            let close_in_time =
+                now.duration_since(self.last_click_time) < Duration::from_millis(400);
+            let close_in_space =
+                (mx - self.last_click_pos.0).hypot(my - self.last_click_pos.1) < 6.0;
+            if close_in_time && close_in_space {
+                self.click_count = (self.click_count % 3) + 1;
+            } else {
+                self.click_count = 1;
+            }
+            self.last_click_time = now;
+            self.last_click_pos = (mx, my);
+
+            if ctrl {
+                self.state
+                    .active_doc_mut()
+                    .selections
+                    .toggle_or_add_caret(pos);
+            } else if shift {
+                let doc = self.state.active_doc_mut();
+                let anchor = doc.selections.primary().anchor;
+                doc.selections.set_primary(Selection::range(anchor, pos));
+            } else if self.click_count == 2 {
+                let doc = self.state.active_doc_mut();
+                if let Some((ws, we)) = doc.buffer.word_range_at(pos) {
+                    doc.selections.set_primary(Selection::range(ws, we));
+                }
+            } else if self.click_count == 3 {
+                let doc = self.state.active_doc_mut();
+                let ls = doc.buffer.line_start_char(line);
+                let le = doc.buffer.line_end_char_with_eol(line);
+                doc.selections.set_primary(Selection::range(ls, le));
+            } else {
+                self.state.active_doc_mut().selections = SelectionSet::single(pos);
+                self.drag = DragMode::TextSelection;
+            }
+            self.request_redraw();
+        }
+    }
+
+    fn handle_mouse_move(&mut self, x: f32, y: f32) {
+        self.mouse_pos = (x, y);
+
+        // Update mouse cursor shape
+        if let Some(ref win) = self.window {
+            let icon = if self.state.confirm_close.is_some() {
+                if self.layout.confirm_buttons.iter().any(|r| r.contains(x, y)) {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Default
+                }
+            } else if self.menu_state.has_any_popup() {
+                CursorIcon::Default
+            } else if self.layout.editor.contains(x, y)
+                || (self.state.find.visible
+                    && (self.layout.find_input.contains(x, y)
+                        || self.layout.replace_input.contains(x, y)))
+            {
+                CursorIcon::Text
+            } else if self.layout.menu_bar.contains(x, y)
+                || self.layout.tab_bar.contains(x, y)
+                || self.layout.status_bar.contains(x, y)
+            {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            };
+            win.set_cursor(icon);
+        }
+
+        if self.state.confirm_close.is_some() {
+            self.request_redraw();
+            return;
+        }
+
+        if self.menu_state.tab_context.is_some() {
+            self.request_redraw();
+            return;
+        }
+
+        // Live hover switching for open menus & cascading submenus
+        if self.menu_state.is_open() {
+            if self.layout.menu_bar.contains(x, y) {
+                for &(idx, rect) in &self.layout.menu_top_rects {
+                    if rect.contains(x, y) && self.menu_state.open_top != Some(idx) {
+                        self.menu_state.open_top = Some(idx);
+                        self.menu_state.open_submenu = None;
+                        self.request_redraw();
+                        return;
+                    }
+                }
+            }
+            if let Some(top_idx) = self.menu_state.open_top {
+                if self.layout.menu_dropdown.contains(x, y) {
+                    for &(i, rect) in &self.layout.menu_item_rects {
+                        if rect.contains(x, y) {
+                            let is_sub = matches!(
+                                self.layout.menus.get(top_idx).and_then(|t| t.items.get(i)),
+                                Some(MenuEntry::Submenu { .. })
+                            );
+                            let next_sub = if is_sub { Some(i) } else { None };
+                            if self.menu_state.open_submenu != next_sub {
+                                self.menu_state.open_submenu = next_sub;
+                            }
+                            self.request_redraw();
+                            return;
+                        }
+                    }
+                }
+            }
+            self.request_redraw();
+            return;
+        }
+
+        match self.drag {
+            DragMode::None => {
+                if self.layout.menu_bar.contains(x, y)
+                    || self.layout.tab_bar.contains(x, y)
+                    || self.layout.status_bar.contains(x, y)
+                {
+                    self.request_redraw();
+                }
+            }
+            DragMode::TextSelection => {
+                let (line, col) = self.layout.pixel_to_line_col(self.state.active_doc(), x, y);
+                let doc = self.state.active_doc_mut();
+                let pos = doc.buffer.line_col_to_char(line, col);
+                let anchor = doc.selections.primary().anchor;
+                doc.selections.set_primary(Selection::range(anchor, pos));
+                self.request_redraw();
+            }
+            DragMode::ColumnSelection {
+                anchor_line,
+                anchor_col,
+            } => {
+                let (line, col) = self.layout.pixel_to_line_col(self.state.active_doc(), x, y);
+                let doc = self.state.active_doc_mut();
+                doc.selections =
+                    SelectionSet::rectangular(&doc.buffer, anchor_line, anchor_col, line, col);
+                self.request_redraw();
+            }
+            DragMode::Scrollbar { grab_offset_y } => {
+                let avail =
+                    (self.layout.vscroll_track.h - self.layout.vscroll_thumb.h).max(1) as f32;
+                let ratio = ((y - grab_offset_y - self.layout.vscroll_track.y as f32) / avail)
+                    .clamp(0.0, 1.0);
+                let max_s = self.layout.max_scroll_y(&self.state);
+                self.state.active_doc_mut().scroll_y = ratio * max_s;
+                self.request_redraw();
+            }
+            DragMode::TabReorder { from_idx } => {
+                for &(idx, tab_r, _) in &self.layout.tab_rects {
+                    if tab_r.contains(x, y) && idx != from_idx {
+                        self.state.move_tab(from_idx, idx);
+                        self.drag = DragMode::TabReorder { from_idx: idx };
+                        self.request_redraw();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_scroll(&mut self, delta: MouseScrollDelta) {
+        let (dx, dy) = match delta {
+            MouseScrollDelta::LineDelta(lx, ly) => (
+                -lx * self.layout.char_width * 4.0,
+                -ly * self.layout.line_height * 3.0,
+            ),
+            MouseScrollDelta::PixelDelta(pos) => (-pos.x as f32, -pos.y as f32),
+        };
+
+        // Ctrl+Mouse Wheel zooms font size
+        if self.modifiers.control_key() || self.modifiers.super_key() {
+            if dy < 0.0 {
+                self.state.execute_command(Command::ZoomIn);
+            } else if dy > 0.0 {
+                self.state.execute_command(Command::ZoomOut);
+            }
+            self.request_redraw();
+            return;
+        }
+
+        // Shift+Wheel scrolls horizontally
+        let (eff_dx, eff_dy) = if self.modifiers.shift_key() && dx.abs() < 0.01 {
+            (dy, 0.0)
+        } else {
+            (dx, dy)
+        };
+
+        let max_y = self.layout.max_scroll_y(&self.state);
+        let doc = self.state.active_doc_mut();
+        doc.scroll_y = (doc.scroll_y + eff_dy).clamp(0.0, max_y);
+        if !doc.word_wrap {
+            doc.scroll_x = (doc.scroll_x + eff_dx).max(0.0);
+        }
+        self.request_redraw();
+    }
+
+    fn redraw(&mut self) {
+        let (Some(win), Some(surface)) = (self.window.clone(), self.surface.as_mut()) else {
+            return;
+        };
+        let size = win.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let scale = win.scale_factor() as f32;
+        let font_px = self.state.effective_font_size() * scale;
+        let char_w = self
+            .text_engine
+            .measure_mono_cell(&self.state.settings.font_family, font_px);
+
+        self.layout = UiLayout::compute(
+            &self.state,
+            &self.menu_state,
+            size.width as i32,
+            size.height as i32,
+            scale,
+            char_w,
+        );
+        if self.pending_scroll_to_cursor {
+            self.pending_scroll_to_cursor = false;
+            self.layout.ensure_cursor_visible(&mut self.state);
+            self.layout = UiLayout::compute(
+                &self.state,
+                &self.menu_state,
+                size.width as i32,
+                size.height as i32,
+                scale,
+                char_w,
+            );
+        }
+
+        let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+        else {
+            return;
+        };
+        if surface.resize(nw, nh).is_err() {
+            return;
+        }
+        let Ok(mut buffer) = surface.buffer_mut() else {
+            return;
+        };
+        {
+            let mut canvas = Canvas::new(&mut buffer, size.width as usize, size.height as usize);
+            renderer::render_frame(
+                &mut canvas,
+                &mut self.text_engine,
+                &mut self.state,
+                &self.menu_state,
+                &self.layout,
+                self.caret_visible,
+                self.find_has_focus,
+                self.mouse_pos,
+            );
+        }
+        let _ = buffer.present();
+    }
+}
+
+impl ApplicationHandler<AppEvent> for EditorApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title(APP_TITLE)
+            .with_window_icon(app_icon())
+            .with_inner_size(LogicalSize::new(1180.0, 760.0));
+        let attrs = with_app_id(attrs);
+        let window = Rc::new(event_loop.create_window(attrs).expect("create window"));
+        let context = Context::new(window.clone()).expect("create softbuffer context");
+        let surface = Surface::new(&context, window.clone()).expect("create softbuffer surface");
+
+        self.window = Some(window);
+        self.surface = Some(surface);
+        self.update_title();
+        self.request_redraw();
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
+        match event {
+            AppEvent::ConfigChanged => {
+                self.state.reload_config();
+                self.request_redraw();
+            }
+            AppEvent::Async(ev) => {
+                if self.state.apply_async_event(ev) {
+                    self.pending_scroll_to_cursor = true;
+                }
+                self.update_title();
+                self.request_redraw();
+            }
+            AppEvent::IpcOpen(req, wait_tok) => {
+                self.state.apply_ipc_request_with_wait(req, wait_tok);
+                self.layout.ensure_cursor_visible(&mut self.state);
+                self.update_title();
+                if let Some(ref win) = self.window {
+                    win.set_minimized(false);
+                    win.focus_window();
+                    win.request_user_attention(Some(UserAttentionType::Informational));
+                }
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        // Blink caret at ~550ms
+        let blink_interval = Duration::from_millis(550);
+        if now.duration_since(self.last_caret_toggle) >= blink_interval {
+            self.caret_visible = !self.caret_visible;
+            self.last_caret_toggle = now;
+            self.request_redraw();
+        }
+        // Check external file modifications every 2 seconds
+        if now.duration_since(self.last_ext_check) >= Duration::from_secs(2) {
+            self.last_ext_check = now;
+            self.state.autosave_session();
+            if self.state.check_external_modifications() {
+                self.update_title();
+                self.request_redraw();
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            self.last_caret_toggle + blink_interval,
+        ));
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => {
+                let req = self.state.request_quit();
+                self.handle_ui_request(req, event_loop);
+                self.request_redraw();
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                self.redraw();
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.state.open_file(path);
+                self.update_title();
+                self.request_redraw();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.handle_mouse_move(position.x as f32, position.y as f32);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed {
+                    self.handle_mouse_press(button, event_loop);
+                } else {
+                    self.drag = DragMode::None;
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.handle_scroll(delta);
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                // Ignore synthetic X11 FocusIn key-down events (e.g. the Enter key still held
+                // down in the terminal when our window maps in ~86ms!)
+                if !is_synthetic && event.state == ElementState::Pressed {
+                    self.handle_key(&event.logical_key, event.text.as_deref(), event_loop);
+                }
+            }
+            WindowEvent::Focused(true) => {
+                if self.state.check_external_modifications() {
+                    self.update_title();
+                }
+                self.reset_caret_blink();
+                self.request_redraw();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn key_to_stroke(key: &Key, ctrl: bool, alt: bool, shift: bool) -> Option<KeyStroke> {
+    let k = match key {
+        Key::Character(s) => {
+            let lower = s.to_ascii_lowercase();
+            // Normalize shifted symbol keys for shortcuts like Ctrl++ / Ctrl+=
+            match lower.as_str() {
+                "+" => "=".to_string(),
+                "_" => "-".to_string(),
+                other => other.to_string(),
+            }
+        }
+        Key::Named(n) => match n {
+            NamedKey::Enter => "enter".into(),
+            NamedKey::Escape => "escape".into(),
+            NamedKey::Tab => "tab".into(),
+            NamedKey::Backspace => "backspace".into(),
+            NamedKey::Delete => "delete".into(),
+            NamedKey::Insert => "insert".into(),
+            NamedKey::ArrowUp => "up".into(),
+            NamedKey::ArrowDown => "down".into(),
+            NamedKey::ArrowLeft => "left".into(),
+            NamedKey::ArrowRight => "right".into(),
+            NamedKey::Home => "home".into(),
+            NamedKey::End => "end".into(),
+            NamedKey::PageUp => "pageup".into(),
+            NamedKey::PageDown => "pagedown".into(),
+            NamedKey::F1 => "f1".into(),
+            NamedKey::F2 => "f2".into(),
+            NamedKey::F3 => "f3".into(),
+            NamedKey::F4 => "f4".into(),
+            NamedKey::F5 => "f5".into(),
+            NamedKey::F6 => "f6".into(),
+            NamedKey::F7 => "f7".into(),
+            NamedKey::F8 => "f8".into(),
+            NamedKey::F9 => "f9".into(),
+            NamedKey::F10 => "f10".into(),
+            NamedKey::F11 => "f11".into(),
+            NamedKey::F12 => "f12".into(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(KeyStroke {
+        ctrl,
+        alt,
+        shift,
+        key: k,
+    })
+}
+
+fn format_window_title(doc: &Document) -> String {
+    let dirty = if doc.is_dirty() { "● " } else { "" };
+    if let Some(ref p) = doc.file_path {
+        format!("{dirty}{} — {APP_TITLE}", p.display())
+    } else {
+        format!("{dirty}{} — {APP_TITLE}", doc.display_title())
+    }
+}
+
+fn main() {
+    let args = CliArgs::parse();
+
+    let mut read_stdin = false;
+    let mut parsed_files = Vec::new();
+    for arg in &args.files {
+        if arg == "-" {
+            read_stdin = true;
+        } else {
+            parsed_files.push(parse_file_arg(arg));
+        }
+    }
+
+    let stdin_bytes = if read_stdin {
+        let mut buf = Vec::new();
+        let _ = std::io::stdin().read_to_end(&mut buf);
+        Some(buf)
+    } else {
+        None
+    };
+
+    let ipc_req = IpcOpenRequest {
+        files: parsed_files,
+        stdin_bytes,
+        wait: args.wait,
+    };
+
+    // By default, forward files / stdin pipe to an already-running subnotepad window
+    if !args.new_window && ipc::try_forward_to_running_instance(&ipc_req) {
+        return;
+    }
+
+    let event_loop = EventLoop::<AppEvent>::with_user_event()
+        .build()
+        .expect("create event loop");
+    let proxy = event_loop.create_proxy();
+
+    let mut app = EditorApp::new(ipc_req, !args.new_window, proxy);
+    event_loop.run_app(&mut app).expect("run app");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use editor_core::Settings;
+
+    #[test]
+    fn test_window_title_includes_lowercase_name_and_version() {
+        assert_eq!(APP_TITLE, "subnotepad 0.0.2");
+        let settings = Settings::default();
+        let mut doc = Document::new_untitled(1, &settings, "base16-ocean.dark");
+        assert_eq!(format_window_title(&doc), "Untitled — subnotepad 0.0.2");
+
+        doc.insert_text("x", None);
+        assert_eq!(format_window_title(&doc), "● Untitled — subnotepad 0.0.2");
+
+        doc.file_path = Some(PathBuf::from("/tmp/notes.txt"));
+        assert_eq!(
+            format_window_title(&doc),
+            "● /tmp/notes.txt — subnotepad 0.0.2"
+        );
+    }
+
+    #[test]
+    fn test_insert_key_maps_to_toggle_overwrite_command() {
+        editor_core::test_support::isolate_config_dir();
+        let state = EditorState::new_with_options(&[], false);
+        let ks = key_to_stroke(&Key::Named(NamedKey::Insert), false, false, false).unwrap();
+        assert_eq!(ks.key, "insert");
+        assert_eq!(
+            state.keymap.lookup_single(&ks),
+            Some(Command::ToggleOverwrite)
+        );
+
+        // Shift+Insert should not match bare Ins toggle
+        let shift_ins = key_to_stroke(&Key::Named(NamedKey::Insert), false, false, true).unwrap();
+        assert_eq!(state.keymap.lookup_single(&shift_ins), None);
+    }
+}
