@@ -340,6 +340,11 @@ impl EditorState {
                 }
                 false
             }
+            AsyncEvent::DiskMtimes(mtimes) => {
+                self.disk_check_in_flight = false;
+                self.apply_disk_mtimes(mtimes);
+                false
+            }
             AsyncEvent::SessionSaved(result) => {
                 if let Err(e) = self.session_writer.commit(result) {
                     self.set_status(format!("Could not back up unsaved changes: {e}"));

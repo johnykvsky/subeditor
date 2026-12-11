@@ -5,6 +5,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use editor_core::{config::config_dir, IpcOpenRequest};
 
@@ -89,6 +90,9 @@ where
         .name("subnotepad-ipc".into())
         .spawn(move || {
             for stream in listener.incoming().flatten() {
+                // Requests are served one at a time; a client that connects and stalls must not
+                // block every later `subnotepad file` call
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut raw = String::new();
                 let read_ok = {
                     let mut reader = BufReader::new((&stream).take(64 * 1024 * 1024));

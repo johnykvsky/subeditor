@@ -85,6 +85,8 @@ pub enum AsyncEvent {
         result: Result<SavedFileMeta, String>,
     },
     SessionSaved(SessionJobResult),
+    /// Modification times of open files, as `(doc_id, mtime)`; unreadable files are left out.
+    DiskMtimes(Vec<(u64, SystemTime)>),
     SearchCompleted {
         generation: u64,
         doc_id: u64,
@@ -210,6 +212,34 @@ pub fn load_file_streaming<F>(
     large_file_threshold_mb: u64,
     detect_indent: bool,
     cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<LoadedFilePayload, LoadFailure>
+where
+    F: FnMut(u64, u64),
+{
+    load_file_streaming_chunked(
+        path,
+        forced_encoding,
+        fallback_encoding,
+        default_eol,
+        large_file_threshold_mb,
+        detect_indent,
+        STREAM_CHUNK_BYTES,
+        cancel,
+        on_progress,
+    )
+}
+
+/// `load_file_streaming` reading `chunk_bytes` at a time (small sizes exercise chunk boundaries).
+pub(crate) fn load_file_streaming_chunked<F>(
+    path: &Path,
+    forced_encoding: Option<EncodingId>,
+    fallback_encoding: EncodingId,
+    default_eol: LineEnding,
+    large_file_threshold_mb: u64,
+    detect_indent: bool,
+    chunk_bytes: usize,
+    cancel: &AtomicBool,
     mut on_progress: F,
 ) -> Result<LoadedFilePayload, LoadFailure>
 where
@@ -233,7 +263,9 @@ where
     let total_bytes = meta.len();
     let mtime = meta.modified().ok();
 
-    let mut raw_buf = vec![0u8; STREAM_CHUNK_BYTES];
+    // The BOM is recognised in the first chunk, so it must fit (4 bytes for UTF-32)
+    let chunk_bytes = chunk_bytes.max(4);
+    let mut raw_buf = vec![0u8; chunk_bytes];
     let first_n = read_full_chunk(&mut file, &mut raw_buf)
         .map_err(|e| LoadFailure::Error(format!("Read error: {e}")))?;
 
@@ -252,6 +284,7 @@ where
         initial_enc,
         forced_encoding.is_none() && initial_enc == EncodingId::Utf8,
         default_eol,
+        chunk_bytes,
         cancel,
         &mut on_progress,
     )? {
@@ -302,6 +335,7 @@ where
                 retry_enc,
                 false,
                 default_eol,
+                chunk_bytes,
                 cancel,
                 &mut on_progress,
             )? {
@@ -377,6 +411,7 @@ fn stream_decode_with_encoding<F>(
     enc: EncodingId,
     abort_on_utf8_error: bool,
     default_eol: LineEnding,
+    chunk_bytes: usize,
     cancel: &AtomicBool,
     on_progress: &mut F,
 ) -> Result<StreamDecodeAttempt, LoadFailure>
@@ -408,14 +443,14 @@ where
         _ => first_chunk,
     };
 
-    let mut io_buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut io_buf = vec![0u8; chunk_bytes];
 
     match enc {
         EncodingId::Utf32Le | EncodingId::Utf32Be => {
             let le = enc == EncodingId::Utf32Le;
             let mut rem = [0u8; 4];
             let mut rem_len = 0usize;
-            let mut decoded = String::with_capacity(STREAM_CHUNK_BYTES / 2);
+            let mut decoded = String::with_capacity(chunk_bytes / 2);
 
             decode_utf32_chunk(
                 first_payload,
@@ -455,7 +490,7 @@ where
             }
         }
         EncodingId::Iso8859_1 => {
-            let mut decoded = String::with_capacity(STREAM_CHUNK_BYTES);
+            let mut decoded = String::with_capacity(chunk_bytes);
             decoded.extend(first_payload.iter().map(|&b| b as char));
             norm.feed(&decoded);
 
@@ -478,7 +513,7 @@ where
         other => {
             let rs_enc = other.to_encoding_rs().unwrap_or(encoding_rs::WINDOWS_1252);
             let mut decoder = rs_enc.new_decoder_without_bom_handling();
-            let mut decoded = String::with_capacity(STREAM_CHUNK_BYTES + 32);
+            let mut decoded = String::with_capacity(chunk_bytes + 32);
 
             // Peek next chunk so we know whether `first_payload` is already EOF (`is_last = true`)
             let next_n = read_full_chunk(file, &mut io_buf)
@@ -584,7 +619,10 @@ fn decode_utf32_chunk(
             *rem_len += 1;
             idx += 1;
         }
-        if *rem_len == 4 {
+        if *rem_len < 4 {
+            return; // this chunk didn't complete the unit; keep the bytes for the next one
+        }
+        {
             let code = if le {
                 u32::from_le_bytes(*rem)
             } else {
@@ -664,23 +702,26 @@ pub fn spawn_file_load(
 ) {
     thread::spawn(move || {
         let progress_sink = sink.clone();
-        let outcome = load_file_streaming(
-            &path,
-            forced_encoding,
-            fallback_encoding,
-            default_eol,
-            large_file_threshold_mb,
-            detect_indent,
-            &cancel,
-            move |bytes_read, total_bytes| {
-                progress_sink(AsyncEvent::FileLoadProgress {
-                    doc_id,
-                    request_id,
-                    bytes_read,
-                    total_bytes,
-                });
-            },
-        );
+        let outcome = guard_panic(|| {
+            load_file_streaming(
+                &path,
+                forced_encoding,
+                fallback_encoding,
+                default_eol,
+                large_file_threshold_mb,
+                detect_indent,
+                &cancel,
+                move |bytes_read, total_bytes| {
+                    progress_sink(AsyncEvent::FileLoadProgress {
+                        doc_id,
+                        request_id,
+                        bytes_read,
+                        total_bytes,
+                    });
+                },
+            )
+        })
+        .unwrap_or_else(|msg| Err(LoadFailure::Error(format!("Load failed: {msg}"))));
         if matches!(outcome, Err(LoadFailure::Cancelled)) {
             return;
         }
@@ -716,9 +757,11 @@ pub fn save_rope_streaming(
     #[cfg(not(unix))]
     let has_hardlinks = false;
 
-    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let existing = fs::metadata(path).ok();
 
-    // Try creating an atomic sibling temp file when safe (not a symlink or multi-hardlink)
+    // Write a sibling temp file and rename it over the original (not for symlinks or hardlinks,
+    // and not when the original's owner or extended attributes - ACLs, SELinux label, ... - can't
+    // be carried over); otherwise write in place
     let mut temp_target: Option<(PathBuf, File)> = None;
     if !is_symlink && !has_hardlinks {
         if let Some(parent) = path.parent() {
@@ -726,10 +769,20 @@ pub fn save_rope_streaming(
             let tmp_name = format!(".subnotepad_save_{}_{}.tmp", std::process::id(), seq);
             let tmp_path = parent.join(tmp_name);
             if let Ok(f) = File::create(&tmp_path) {
-                if let Some(ref perms) = existing_perms {
-                    let _ = f.set_permissions(perms.clone());
+                let faithful = match existing {
+                    // Ownership first: chown clears setuid/setgid bits that chmod then restores
+                    Some(ref meta) => {
+                        copy_identity(path, meta, &f)
+                            && f.set_permissions(meta.permissions()).is_ok()
+                    }
+                    None => true,
+                };
+                if faithful {
+                    temp_target = Some((tmp_path, f));
+                } else {
+                    drop(f);
+                    let _ = fs::remove_file(&tmp_path);
                 }
-                temp_target = Some((tmp_path, f));
             }
         }
     }
@@ -769,6 +822,106 @@ pub fn save_rope_streaming(
             Err(format!("Save failed: {e}"))
         }
         (Err(e), None) => Err(format!("Save failed: {e}")),
+    }
+}
+
+/// Give `tmp` the owner and extended attributes of `original`, so renaming it over the original
+/// changes nothing but the contents. `false` when that isn't possible (e.g. the file belongs to
+/// another user, or a label can't be set).
+#[cfg(unix)]
+fn copy_identity(original: &Path, meta: &fs::Metadata, tmp: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(tmp_meta) = tmp.metadata() else {
+        return false;
+    };
+    if (tmp_meta.uid() != meta.uid() || tmp_meta.gid() != meta.gid())
+        && std::os::unix::fs::fchown(tmp, Some(meta.uid()), Some(meta.gid())).is_err()
+    {
+        return false;
+    }
+    xattrs::copy_all(original, tmp).is_ok()
+}
+
+#[cfg(not(unix))]
+fn copy_identity(_original: &Path, _meta: &fs::Metadata, _tmp: &File) -> bool {
+    true
+}
+
+/// Extended attributes via the Linux syscalls; elsewhere there's nothing to copy.
+#[cfg(target_os = "linux")]
+mod xattrs {
+    use std::ffi::{CString, OsStr};
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    /// Call a size-probing xattr getter: first for the size, then into a buffer of that size.
+    fn read_sized(mut call: impl FnMut(*mut u8, usize) -> isize) -> io::Result<Vec<u8>> {
+        loop {
+            let size = call(std::ptr::null_mut(), 0);
+            if size < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut buf = vec![0u8; size as usize];
+            let got = call(buf.as_mut_ptr(), buf.len());
+            if got >= 0 {
+                buf.truncate(got as usize);
+                return Ok(buf);
+            }
+            let err = io::Error::last_os_error();
+            // ERANGE: the value grew between the two calls, so ask again
+            if err.raw_os_error() != Some(libc::ERANGE) {
+                return Err(err);
+            }
+        }
+    }
+
+    /// Copy every extended attribute of `src` that `dst` doesn't already have with that value.
+    pub fn copy_all(src: &Path, dst: &File) -> io::Result<()> {
+        let c_src = CString::new(src.as_os_str().as_bytes())?;
+        // SAFETY: `c_src` is NUL-terminated and `buf` has room for `len` bytes
+        let names = match read_sized(|buf, len| unsafe {
+            libc::listxattr(c_src.as_ptr(), buf.cast(), len)
+        }) {
+            Ok(n) => n,
+            Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let fd = dst.as_raw_fd();
+        for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+            let c_name = CString::new(name)?;
+            // SAFETY: as above; `fd` stays open for the borrow of `dst`
+            let value = read_sized(|buf, len| unsafe {
+                libc::getxattr(c_src.as_ptr(), c_name.as_ptr(), buf.cast(), len)
+            })?;
+            let current = read_sized(|buf, len| unsafe {
+                libc::fgetxattr(fd, c_name.as_ptr(), buf.cast(), len)
+            });
+            if current.as_ref().is_ok_and(|v| *v == value) {
+                continue; // e.g. an SELinux label the new file already got from its directory
+            }
+            // SAFETY: `value` is a live buffer of `value.len()` bytes
+            let rc = unsafe {
+                libc::fsetxattr(fd, c_name.as_ptr(), value.as_ptr().cast(), value.len(), 0)
+            };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("{}: {err}", OsStr::from_bytes(name).to_string_lossy()),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+mod xattrs {
+    pub fn copy_all(_src: &std::path::Path, _dst: &std::fs::File) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -982,10 +1135,38 @@ fn encode_and_write_piece<W: Write>(
 }
 
 /// Spawn a non-blocking background file save worker writing an $O(1)$ `Rope` snapshot to disk.
+/// Run `f`, turning a panic into `Err(message)` so a worker thread always reports back instead of
+/// leaving the editor waiting forever (e.g. a tab stuck "loading").
+pub(crate) fn guard_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unexpected error".into());
+        format!("internal error ({msg})")
+    })
+}
+
+/// Read the modification time of each file on a background thread.
+pub fn spawn_disk_check(files: Vec<(u64, PathBuf)>, sink: AsyncSink) {
+    thread::spawn(move || {
+        let mtimes = files
+            .into_iter()
+            .filter_map(|(id, path)| {
+                let mtime = fs::metadata(path).and_then(|m| m.modified()).ok()?;
+                Some((id, mtime))
+            })
+            .collect();
+        sink(AsyncEvent::DiskMtimes(mtimes));
+    });
+}
+
 /// Write `job` on a background thread and report the outcome via `sink`.
 pub fn spawn_file_save(doc_id: u64, job: SaveJob, sink: AsyncSink) {
     thread::spawn(move || {
-        let result = job.write();
+        let result =
+            guard_panic(|| job.write()).unwrap_or_else(|msg| Err(format!("Save failed: {msg}")));
         sink(AsyncEvent::FileSaved {
             doc_id,
             ticket: job.ticket,
@@ -1071,14 +1252,21 @@ impl BackgroundSearchWorker {
                         if let Some(job) = pending_find {
                             let my_gen = job.generation;
                             if find_gen.load(Ordering::Relaxed) == my_gen {
-                                let res = search::find_all_in_rope_cancellable(
-                                    &job.rope,
-                                    &job.query,
-                                    &job.options,
-                                    job.scopes.as_deref(),
-                                    MAX_FIND_MATCHES,
-                                    &|| find_gen.load(Ordering::Relaxed) != my_gen,
-                                );
+                                let res = guard_panic(|| {
+                                    search::find_all_in_rope_cancellable(
+                                        &job.rope,
+                                        &job.query,
+                                        &job.options,
+                                        job.scopes.as_deref(),
+                                        MAX_FIND_MATCHES,
+                                        &|| find_gen.load(Ordering::Relaxed) != my_gen,
+                                    )
+                                })
+                                .unwrap_or_else(|msg| {
+                                    Err(CancellableSearchError::Regex(format!(
+                                        "Search failed: {msg}"
+                                    )))
+                                });
                                 match res {
                                     Ok(matches) => {
                                         if find_gen.load(Ordering::Relaxed) == my_gen {
@@ -1116,14 +1304,17 @@ impl BackgroundSearchWorker {
                                     in_selection: false,
                                     preserve_case: false,
                                 };
-                                let res = search::find_all_in_rope_cancellable(
-                                    &job.rope,
-                                    &job.token,
-                                    &opts,
-                                    None,
-                                    2000,
-                                    &|| smart_gen.load(Ordering::Relaxed) != my_gen,
-                                );
+                                let res = guard_panic(|| {
+                                    search::find_all_in_rope_cancellable(
+                                        &job.rope,
+                                        &job.token,
+                                        &opts,
+                                        None,
+                                        2000,
+                                        &|| smart_gen.load(Ordering::Relaxed) != my_gen,
+                                    )
+                                })
+                                .unwrap_or(Err(CancellableSearchError::Cancelled));
                                 if let Ok(matches) = res {
                                     if smart_gen.load(Ordering::Relaxed) == my_gen {
                                         (job.sink)(AsyncEvent::SmartHighlightsCompleted {
@@ -1324,5 +1515,70 @@ mod tests {
             &|| true,
         );
         assert_eq!(res, Err(CancellableSearchError::Cancelled));
+    }
+
+    /// Streaming decode must give exactly what decoding the whole file at once gives, wherever
+    /// chunk boundaries fall: inside multi-byte sequences, between `\r` and `\n`, or in a BOM.
+    #[test]
+    fn streaming_decode_matches_one_shot_decode_at_any_chunk_size() {
+        use crate::encoding::{decode_bytes, encode_str};
+        use crate::test_support::Rng;
+
+        let encodings = [
+            EncodingId::Utf8,
+            EncodingId::Utf8Bom,
+            EncodingId::Utf16Le,
+            EncodingId::Utf16LeBom,
+            EncodingId::Utf16Be,
+            EncodingId::Utf16BeBom,
+            EncodingId::Utf32Le,
+            EncodingId::Utf32Be,
+            EncodingId::Iso8859_1,
+            EncodingId::Windows1252,
+            EncodingId::ShiftJis,
+            EncodingId::EucJp,
+            EncodingId::Gb18030,
+            EncodingId::Big5,
+            EncodingId::EucKr,
+        ];
+        let pool = [
+            'a', 'Z', ' ', '\t', '\r', '\n', '\r', '\n', 'é', 'ß', '日', '本', '語', '😀',
+        ];
+        let path =
+            std::env::temp_dir().join(format!("subnotepad_stream_fuzz_{}.bin", std::process::id()));
+        for seed in 0..1500u64 {
+            let mut rng = Rng::new(seed);
+            let enc = *rng.pick(&encodings);
+            let len = rng.below(200);
+            let text: String = (0..len).map(|_| *rng.pick(&pool)).collect();
+            let (mut bytes, _) = encode_str(&text, enc);
+            // Sometimes break the encoding with stray bytes
+            for _ in 0..rng.below(3) {
+                let at = rng.below(bytes.len() + 1);
+                bytes.insert(at, rng.below(256) as u8);
+            }
+            fs::write(&path, &bytes).unwrap();
+            let chunk = 1 + rng.below(17);
+
+            let got = load_file_streaming_chunked(
+                &path,
+                Some(enc),
+                EncodingId::Windows1252,
+                LineEnding::Lf,
+                0,
+                false,
+                chunk,
+                &AtomicBool::new(false),
+                |_, _| {},
+            )
+            .unwrap();
+            let (decoded, had_errors) = decode_bytes(&bytes, enc);
+            let (expected, eol) = LineEnding::detect_and_normalize(&decoded, LineEnding::Lf);
+            let ctx = format!("seed {seed}, {enc:?}, chunk {chunk}, bytes {bytes:?}");
+            assert_eq!(got.buffer.to_string_full(), expected, "{ctx}");
+            assert_eq!(got.line_ending, eol, "{ctx}");
+            assert_eq!(got.had_decode_errors, had_errors, "{ctx}");
+        }
+        let _ = fs::remove_file(&path);
     }
 }

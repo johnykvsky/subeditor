@@ -344,7 +344,7 @@ impl UiLayout {
             ),
             (
                 StatusPillId::Encoding,
-                doc.encoding.short_name().len().max(5) as f32 * 7.5 + 20.0,
+                doc.encoding_label().chars().count().max(5) as f32 * 7.5 + 20.0,
             ),
             (StatusPillId::LineEnding, 46.0),
             (StatusPillId::Indent, 84.0),

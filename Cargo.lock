@@ -830,13 +830,14 @@ checksum = "edf234dd1594d6dd434a8fb8cada51ddbbc593e40e4a01556a0b31c62da2775b"
 
 [[package]]
 name = "editor-core"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "chardetng",
  "directories",
  "encoding_rs",
  "fancy-regex",
  "json_comments",
+ "libc",
  "regex",
  "ropey",
  "serde",
@@ -2736,7 +2737,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "subnotepad"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "arboard",
  "clap",

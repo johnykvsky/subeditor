@@ -4,6 +4,7 @@ mod layout;
 mod menu;
 mod renderer;
 
+use std::cell::Cell;
 use std::io::Read;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -16,18 +17,18 @@ use clap::Parser;
 use editor_core::{
     config::{config_dir, user_keymap_path, user_settings_path},
     AsyncEvent, AsyncSink, Command, ConfirmChoice, CursorMove, Document, EditorState, FindFocus,
-    IpcOpenRequest, KeyStroke, PaletteMode, Selection, SelectionSet, UiRequest,
+    IpcOpenRequest, KeyStroke, PaletteMode, Rgba, Selection, SelectionSet, UiRequest,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, UserAttentionType, Window, WindowId};
 
-use crate::canvas::{Canvas, TextEngine};
+use crate::canvas::{Canvas, Rect, TextEngine};
 use crate::ipc::IpcServerGuard;
 use crate::layout::{FindButtonId, StatusPillId, UiLayout};
 use crate::menu::{execute_menu_action, MenuAction, MenuEntry, MenuState};
@@ -170,6 +171,23 @@ struct EditorApp {
     last_click_pos: (f32, f32),
     click_count: u8,
     caret_visible: bool,
+    /// Something other than the caret blink changed since the last full render.
+    frame_dirty: Cell<bool>,
+    /// The pending redraw was requested only to blink the caret.
+    blink_redraw: bool,
+    /// The last full render with carets left out, and where its blinking carets go: a blink
+    /// repaints from these instead of rendering the whole window again.
+    base_frame: Vec<u32>,
+    base_size: (u32, u32),
+    blink_marks: Vec<(Rect, Rgba)>,
+    /// Blink repaints presented as damage only since the last full present.
+    damage_presents: u8,
+    /// Text the input method is composing, and its cursor (a byte offset).
+    preedit: String,
+    preedit_cursor: Option<usize>,
+    /// Where the focused input's caret is, and the last area reported to the input method.
+    ime_spot: Option<Rect>,
+    ime_area_sent: Option<Rect>,
     /// The window has keyboard focus; the caret only blinks (and wakes the loop) while it does.
     window_focused: bool,
     find_has_focus: bool,
@@ -245,6 +263,16 @@ impl EditorApp {
             last_click_pos: (0.0, 0.0),
             click_count: 0,
             caret_visible: true,
+            frame_dirty: Cell::new(true),
+            blink_redraw: false,
+            base_frame: Vec::new(),
+            base_size: (0, 0),
+            blink_marks: Vec::new(),
+            damage_presents: 0,
+            preedit: String::new(),
+            preedit_cursor: None,
+            ime_spot: None,
+            ime_area_sent: None,
             window_focused: true,
             find_has_focus: false,
             pending_scroll_to_cursor: has_cli_targets,
@@ -294,6 +322,7 @@ impl EditorApp {
     }
 
     fn request_redraw(&self) {
+        self.frame_dirty.set(true);
         if let Some(ref win) = self.window {
             win.request_redraw();
         }
@@ -366,6 +395,57 @@ impl EditorApp {
 
     fn is_find_focused(&self) -> bool {
         self.state.find.visible && self.find_has_focus && !self.state.palette.visible
+    }
+
+    fn insert_palette_text(&mut self, t: &str) {
+        if !t.chars().any(|c| c.is_control()) {
+            self.state.palette.input.insert(t);
+            self.state.rebuild_palette_items();
+        }
+    }
+
+    fn insert_find_text(&mut self, t: &str) {
+        if !t.chars().any(|c| c.is_control()) {
+            self.state.find.active_input_mut().insert(t);
+            self.state.find.invalidate();
+            self.state.refresh_find_matches();
+        }
+    }
+
+    fn insert_editor_text(&mut self, t: &str) {
+        if !t.is_empty() && !t.chars().any(|c| c.is_control()) {
+            self.state.type_text(t);
+            self.state.find.invalidate();
+        }
+    }
+
+    /// Input-method events: composed text goes wherever typed text would; the text still being
+    /// composed is shown at the caret until it's committed or cancelled.
+    fn handle_ime(&mut self, ime: Ime, event_loop: &ActiveEventLoop) {
+        match ime {
+            Ime::Preedit(text, cursor) => {
+                self.preedit = text;
+                self.preedit_cursor = cursor.map(|(start, _)| start);
+            }
+            Ime::Commit(text) => {
+                self.preedit.clear();
+                self.reset_caret_blink();
+                if self.state.confirm_close.is_some() || self.menu_state.has_any_popup() {
+                    // Nothing takes text there
+                } else if self.state.palette.visible {
+                    self.insert_palette_text(&text);
+                } else if self.is_find_focused() {
+                    self.insert_find_text(&text);
+                } else {
+                    self.insert_editor_text(&text);
+                    self.layout.ensure_cursor_visible(&mut self.state);
+                    self.update_title();
+                    self.check_auto_exit_after_wait(event_loop);
+                }
+            }
+            Ime::Enabled | Ime::Disabled => self.preedit.clear(),
+        }
+        self.request_redraw();
     }
 
     fn handle_key(&mut self, logical_key: &Key, text: Option<&str>, event_loop: &ActiveEventLoop) {
@@ -515,10 +595,7 @@ impl EditorApp {
             _ => {
                 if !ctrl && !alt {
                     if let Some(t) = text {
-                        if !t.chars().any(|c| c.is_control()) {
-                            self.state.palette.input.insert(t);
-                            self.state.rebuild_palette_items();
-                        }
+                        self.insert_palette_text(t);
                     }
                 }
             }
@@ -706,11 +783,7 @@ impl EditorApp {
             _ => {
                 if !ctrl && !alt {
                     if let Some(t) = text {
-                        if !t.chars().any(|c| c.is_control()) {
-                            self.state.find.active_input_mut().insert(t);
-                            self.state.find.invalidate();
-                            self.state.refresh_find_matches();
-                        }
+                        self.insert_find_text(t);
                     }
                 }
             }
@@ -815,10 +888,7 @@ impl EditorApp {
             _ => {
                 if !ctrl && !alt {
                     if let Some(t) = text {
-                        if !t.is_empty() && !t.chars().any(|c| c.is_control()) {
-                            self.state.type_text(t);
-                            self.state.find.invalidate();
-                        }
+                        self.insert_editor_text(t);
                     }
                 }
             }
@@ -1615,7 +1685,9 @@ impl EditorApp {
         let Ok(mut buffer) = surface.buffer_mut() else {
             return;
         };
-        {
+        let full = self.frame_dirty.get() || self.base_size != (size.width, size.height);
+        if full {
+            // Render without carets and keep that, then add the carets on top
             let mut canvas = Canvas::new(&mut buffer, size.width as usize, size.height as usize);
             renderer::render_frame(
                 &mut canvas,
@@ -1623,12 +1695,70 @@ impl EditorApp {
                 &mut self.state,
                 &self.menu_state,
                 &self.layout,
-                self.caret_visible,
+                false,
                 self.find_has_focus,
                 self.mouse_pos,
             );
+            self.blink_marks = std::mem::take(&mut canvas.blink_marks);
+            self.ime_spot = canvas.ime_spot;
+            self.base_frame.clear();
+            self.base_frame.extend_from_slice(&buffer);
+            self.base_size = (size.width, size.height);
+            self.frame_dirty.set(false);
+        } else {
+            buffer.copy_from_slice(&self.base_frame);
         }
-        let _ = buffer.present();
+        {
+            let mut canvas = Canvas::new(&mut buffer, size.width as usize, size.height as usize);
+            if self.caret_visible {
+                for &(rect, color) in &self.blink_marks {
+                    canvas.fill_rect(rect, color);
+                }
+            }
+            if let (false, Some(spot)) = (self.preedit.is_empty(), self.ime_spot) {
+                let t = &self.state.theme;
+                draw_preedit(
+                    &mut self.text_engine,
+                    &mut canvas,
+                    spot,
+                    &self.preedit,
+                    self.preedit_cursor,
+                    (t.editor_bg, t.editor_fg, t.caret),
+                );
+            }
+        }
+        if self.ime_spot != self.ime_area_sent {
+            self.ime_area_sent = self.ime_spot;
+            if let Some(r) = self.ime_spot {
+                win.set_ime_cursor_area(
+                    PhysicalPosition::new(r.x, r.y),
+                    PhysicalSize::new(r.w.max(1) as u32, r.h.max(1) as u32),
+                );
+            }
+        }
+        // A blink changes only the caret pixels; anything else (expose, resize) repaints all
+        let damage: Vec<softbuffer::Rect> = self
+            .blink_marks
+            .iter()
+            .filter_map(|&(r, _)| {
+                Some(softbuffer::Rect {
+                    x: u32::try_from(r.x).ok()?,
+                    y: u32::try_from(r.y).ok()?,
+                    width: NonZeroU32::new(u32::try_from(r.w).ok()?)?,
+                    height: NonZeroU32::new(u32::try_from(r.h).ok()?)?,
+                })
+            })
+            .collect();
+        // Every few blinks present everything anyway, healing any expose that coincided with a
+        // blink and was folded into its damage-only present
+        let blink_only = !full && std::mem::take(&mut self.blink_redraw);
+        if blink_only && !damage.is_empty() && self.damage_presents < 4 {
+            self.damage_presents += 1;
+            let _ = buffer.present_with_damage(&damage);
+        } else {
+            self.damage_presents = 0;
+            let _ = buffer.present();
+        }
     }
 }
 
@@ -1646,6 +1776,7 @@ impl ApplicationHandler<AppEvent> for EditorApp {
         let context = Context::new(window.clone()).expect("create softbuffer context");
         let surface = Surface::new(&context, window.clone()).expect("create softbuffer surface");
 
+        window.set_ime_allowed(true);
         self.window = Some(window);
         self.surface = Some(surface);
         self.update_title();
@@ -1692,12 +1823,20 @@ impl ApplicationHandler<AppEvent> for EditorApp {
         if self.window_focused && now.duration_since(self.last_caret_toggle) >= blink_interval {
             self.caret_visible = !self.caret_visible;
             self.last_caret_toggle = now;
-            self.request_redraw();
+            // Not `request_redraw`: only the caret changed, so the last frame can be reused
+            self.blink_redraw = true;
+            if let Some(ref win) = self.window {
+                win.request_redraw();
+            }
         }
         // Back up the session and check for external file modifications every 2 seconds
         if now.duration_since(self.last_ext_check) >= ext_check_interval {
             self.last_ext_check = now;
+            let status_before = self.state.status_message.clone();
             self.state.autosave_session();
+            if self.state.status_message != status_before {
+                self.request_redraw();
+            }
             if self.state.check_external_modifications() {
                 self.update_title();
                 self.request_redraw();
@@ -1760,6 +1899,7 @@ impl ApplicationHandler<AppEvent> for EditorApp {
                     self.handle_key(&event.logical_key, event.text.as_deref(), event_loop);
                 }
             }
+            WindowEvent::Ime(ime) => self.handle_ime(ime, event_loop),
             WindowEvent::Focused(true) => {
                 self.window_focused = true;
                 if self.state.check_external_modifications() {
@@ -1776,6 +1916,35 @@ impl ApplicationHandler<AppEvent> for EditorApp {
             }
             _ => {}
         }
+    }
+}
+
+/// Show the text being composed, underlined, at the input's caret.
+fn draw_preedit(
+    text_engine: &mut TextEngine,
+    canvas: &mut Canvas<'_>,
+    spot: Rect,
+    text: &str,
+    cursor: Option<usize>,
+    (bg, fg, line): (Rgba, Rgba, Rgba),
+) {
+    let font_px = spot.h as f32 * 0.72;
+    let cell = (spot.h as f32 * 0.6).max(1.0);
+    // Wide (CJK) characters take about two cells
+    let cells = |s: &str| -> f32 {
+        s.chars()
+            .map(|c| if c as u32 >= 0x2E80 { 2.0 } else { 1.0 })
+            .sum()
+    };
+    let w = (cells(text) * cell).ceil() as i32 + 4;
+    canvas.fill_rect(Rect::new(spot.x, spot.y, w, spot.h), bg);
+    let ty = spot.y + ((spot.h as f32 - font_px * 1.3) / 2.0).round() as i32;
+    text_engine.draw_ui_text(canvas, spot.x + 2, ty, text, fg, font_px, false, false);
+    canvas.fill_rect(Rect::new(spot.x, spot.bottom() - 2, w, 1), line);
+    if let Some(byte) = cursor {
+        let before = text.get(..byte).unwrap_or(text);
+        let cx = spot.x + 2 + (cells(before) * cell).round() as i32;
+        canvas.fill_rect(Rect::new(cx, spot.y + 1, 1, spot.h - 2), line);
     }
 }
 
@@ -1876,7 +2045,28 @@ fn main() {
     let proxy = event_loop.create_proxy();
 
     let mut app = EditorApp::new(ipc_req, !args.new_window, proxy);
-    event_loop.run_app(&mut app).expect("run app");
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        event_loop.run_app(&mut app)
+    }));
+    match run {
+        Ok(result) => result.expect("run app"),
+        Err(panic) => {
+            // Save what we can before going down; the panic message is already on stderr
+            match app.state.emergency_backup() {
+                Ok(files) if files.is_empty() => {
+                    eprintln!("subnotepad crashed; open tabs and unsaved text were backed up and will be restored on the next start");
+                }
+                Ok(files) => {
+                    eprintln!("subnotepad crashed; unsaved text was written to:");
+                    for f in files {
+                        eprintln!("  {}", f.display());
+                    }
+                }
+                Err(e) => eprintln!("subnotepad crashed and could not back up unsaved text: {e}"),
+            }
+            std::panic::resume_unwind(panic);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1886,18 +2076,18 @@ mod tests {
 
     #[test]
     fn test_window_title_includes_lowercase_name_and_version() {
-        assert_eq!(APP_TITLE, "subnotepad 0.0.3");
+        assert_eq!(APP_TITLE, "subnotepad 0.0.4");
         let settings = Settings::default();
         let mut doc = Document::new_untitled(1, &settings, "base16-ocean.dark");
-        assert_eq!(format_window_title(&doc), "Untitled — subnotepad 0.0.3");
+        assert_eq!(format_window_title(&doc), "Untitled — subnotepad 0.0.4");
 
         doc.insert_text("x", None);
-        assert_eq!(format_window_title(&doc), "● Untitled — subnotepad 0.0.3");
+        assert_eq!(format_window_title(&doc), "● Untitled — subnotepad 0.0.4");
 
         doc.file_path = Some(PathBuf::from("/tmp/notes.txt"));
         assert_eq!(
             format_window_title(&doc),
-            "● /tmp/notes.txt — subnotepad 0.0.3"
+            "● /tmp/notes.txt — subnotepad 0.0.4"
         );
     }
 

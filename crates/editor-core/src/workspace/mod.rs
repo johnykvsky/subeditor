@@ -458,6 +458,8 @@ pub struct EditorState {
     after_save: HashMap<u64, CloseContinuation>,
     /// Quit was requested while saves were running; retry once they finish.
     quit_after_saves: bool,
+    /// A background check of file timestamps is running.
+    disk_check_in_flight: bool,
     /// A request raised by background work, for the shell to pick up via `take_ui_request`.
     pending_ui: Option<UiRequest>,
     pub status_message: Option<String>,
@@ -606,6 +608,7 @@ impl EditorState {
             pending_close_after_save_as: None,
             after_save: HashMap::new(),
             quit_after_saves: false,
+            disk_check_in_flight: false,
             pending_ui: None,
             status_message,
             pending_chord: None,
@@ -683,6 +686,43 @@ impl EditorState {
                 self.settings.hot_exit,
             )
             .map_err(|e| format!("Could not back up unsaved changes: {e}"))
+    }
+
+    /// Last-resort backup after a crash: the Hot Exit session when this window keeps one,
+    /// otherwise each unsaved buffer as a file under `recovery/` in the config directory.
+    /// Returns the recovery files written.
+    pub fn emergency_backup(&mut self) -> Result<Vec<PathBuf>, String> {
+        if self.persists_session && self.settings.hot_exit && self.save_session().is_ok() {
+            return Ok(Vec::new());
+        }
+        let dir = config_dir().join("recovery");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut written = Vec::new();
+        for doc in self.documents.iter().filter(|d| d.is_dirty()) {
+            let name: String = doc
+                .display_title()
+                .chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || ".-_".contains(c) {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let path = dir.join(format!("{stamp}_{}_{name}", doc.id));
+            let result = std::fs::File::create(&path)
+                .and_then(|f| doc.buffer.rope().write_to(std::io::BufWriter::new(f)));
+            match result {
+                Ok(()) => written.push(path),
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+        Ok(written)
     }
 
     /// Periodic crash protection: save the session if tabs or their contents changed. With a
@@ -763,14 +803,49 @@ impl EditorState {
         }
     }
 
+    /// Look for files changed on disk by other programs: unmodified tabs reload, modified ones
+    /// are flagged. With a sink the file timestamps are read on a worker thread (a stalled network
+    /// mount can't freeze the UI) and results arrive as `AsyncEvent::DiskMtimes`; returns `true`
+    /// only when something changed synchronously.
     pub fn check_external_modifications(&mut self) -> bool {
+        let files: Vec<(u64, PathBuf)> = self
+            .documents
+            .iter()
+            .filter(|d| d.loading.is_none() && d.saving.is_none())
+            .filter_map(|d| d.file_path.clone().map(|p| (d.id, p)))
+            .collect();
+        if let Some(sink) = self.async_sink.clone() {
+            // At most one check at a time, so a hung mount can't pile up threads
+            if !self.disk_check_in_flight && !files.is_empty() {
+                self.disk_check_in_flight = true;
+                crate::async_io::spawn_disk_check(files, sink);
+            }
+            return false;
+        }
+        let mtimes = files
+            .into_iter()
+            .filter_map(|(id, p)| {
+                let mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok()?;
+                Some((id, mtime))
+            })
+            .collect();
+        self.apply_disk_mtimes(mtimes)
+    }
+
+    /// Act on fresh disk timestamps. Returns `true` if any file changed.
+    fn apply_disk_mtimes(&mut self, mtimes: Vec<(u64, std::time::SystemTime)>) -> bool {
         let mut any_changed = false;
         let settings = self.settings.clone();
-        for idx in 0..self.documents.len() {
-            if self.documents[idx].loading.is_some() || self.documents[idx].saving.is_some() {
+        for (doc_id, mtime) in mtimes {
+            let Some(idx) = self.documents.iter().position(|d| d.id == doc_id) else {
+                continue;
+            };
+            let doc = &self.documents[idx];
+            // Busy since the check started: its own completion records the new state
+            if doc.loading.is_some() || doc.saving.is_some() {
                 continue;
             }
-            if self.documents[idx].check_external_change() {
+            if self.documents[idx].note_disk_mtime(mtime) {
                 any_changed = true;
                 if !self.documents[idx].is_dirty() {
                     let _ = self.reload_doc_idx(idx, &settings);

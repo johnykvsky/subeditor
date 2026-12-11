@@ -175,6 +175,11 @@ pub struct Document {
     overwrite_warned_mtime: Option<SystemTime>,
     /// `(encoding, version)` of the last save refused because it would lose characters.
     lossy_warned: Option<(EncodingId, u64)>,
+    /// Some bytes of the file couldn't be decoded and show as U+FFFD; writing the text back
+    /// would replace the original bytes.
+    pub decode_lossy: bool,
+    /// `version` at which a save over the undecodable bytes was refused once.
+    decode_lossy_warned: Option<u64>,
     /// Disk mtime already reported by `check_external_change`.
     noticed_mtime: Option<SystemTime>,
     pub scroll_y: f32,
@@ -216,6 +221,8 @@ impl Document {
             externally_modified: false,
             overwrite_warned_mtime: None,
             lossy_warned: None,
+            decode_lossy: false,
+            decode_lossy_warned: None,
             noticed_mtime: None,
             wrap_index: RefCell::default(),
             scroll_y: 0.0,
@@ -298,6 +305,8 @@ impl Document {
         }
         self.encoding = p.encoding;
         self.line_ending = p.line_ending;
+        self.decode_lossy = p.had_decode_errors;
+        self.decode_lossy_warned = None;
         self.disk_size_bytes = p.disk_size_bytes;
         self.last_mtime = p.mtime;
         self.externally_modified = false;
@@ -329,18 +338,37 @@ impl Document {
 
         let enc = p.encoding.short_name();
         match kind {
-            AsyncLoadKind::InitialOpen => format!(
-                "Opened {} ({enc}, {}{})",
-                self.display_title(),
-                p.line_ending.display_name(),
-                if is_large { ", Large File Mode" } else { "" }
-            ),
+            AsyncLoadKind::InitialOpen => self.opened_message(),
+            AsyncLoadKind::Reload if p.had_decode_errors => {
+                format!("Reloaded ({enc}, contains undecodable bytes)")
+            }
             AsyncLoadKind::Reload => format!("Reloaded ({enc})"),
             AsyncLoadKind::ReopenWithEncoding(_) if p.had_decode_errors => {
                 format!("Reopened as {enc} (contains replacement characters)")
             }
             AsyncLoadKind::ReopenWithEncoding(_) => format!("Reopened as {enc}"),
         }
+    }
+
+    /// Status line after opening this file.
+    pub fn opened_message(&self) -> String {
+        let enc = self.encoding.short_name();
+        if self.decode_lossy {
+            return format!(
+                "Opened {} ({enc}): some bytes couldn't be decoded and show as \u{FFFD}",
+                self.display_title()
+            );
+        }
+        format!(
+            "Opened {} ({enc}, {}{})",
+            self.display_title(),
+            self.line_ending.display_name(),
+            if self.is_large_file {
+                ", Large File Mode"
+            } else {
+                ""
+            }
+        )
     }
 
     pub fn display_title(&self) -> String {
@@ -357,6 +385,15 @@ impl Document {
 
     pub fn is_dirty(&self) -> bool {
         self.history.is_dirty()
+    }
+
+    /// Encoding name for the status bar, flagged when the file had undecodable bytes.
+    pub fn encoding_label(&self) -> String {
+        if self.decode_lossy {
+            format!("{} \u{26A0}", self.encoding.short_name())
+        } else {
+            self.encoding.short_name().to_string()
+        }
     }
 
     pub fn set_syntax(&mut self, syntax_name: String, theme_syntax_name: &str) {
@@ -449,6 +486,12 @@ impl Document {
         let Ok(mtime) = meta.modified() else {
             return false;
         };
+        self.note_disk_mtime(mtime)
+    }
+
+    /// Record the file's current modification time; `true` the first time it differs from what
+    /// we loaded or saved.
+    pub fn note_disk_mtime(&mut self, mtime: SystemTime) -> bool {
         if let Some(prev) = self.last_mtime {
             if mtime != prev && self.noticed_mtime != Some(mtime) {
                 self.noticed_mtime = Some(mtime);
@@ -474,6 +517,30 @@ impl Document {
         self.overwrite_warned_mtime = Some(disk);
         self.externally_modified = true;
         Err("File changed on disk! Save again to overwrite, or press F5 to reload".into())
+    }
+
+    /// Refuse the first save that would write `U+FFFD` over bytes that couldn't be decoded when the
+    /// file was read. Saving again with the same text confirms.
+    fn confirm_decode_loss(&mut self) -> Result<(), String> {
+        if !self.decode_lossy || self.decode_lossy_warned == Some(self.version) {
+            return Ok(());
+        }
+        self.decode_lossy_warned = Some(self.version);
+        // The U+FFFD placeholders may be all the target encoding lacks; one warning covers that
+        let enc = self.encoding;
+        if self
+            .buffer
+            .rope()
+            .chunks()
+            .all(|c| can_encode(&c.replace('\u{FFFD}', ""), enc))
+        {
+            self.lossy_warned = Some((enc, self.version));
+        }
+        Err(format!(
+            "Not saved: this file has bytes that aren't valid {} and would be replaced by \u{FFFD}. \
+             Reopen with the right encoding, or save again to replace them",
+            self.encoding.short_name()
+        ))
     }
 
     /// Refuse the first save that would lose characters the target encoding can't represent.
@@ -529,6 +596,10 @@ impl Document {
         if !is_save_as {
             self.confirm_overwrite().map_err(SaveError::Refused)?;
         }
+        // Writing elsewhere leaves the original bytes intact
+        if self.file_path.as_ref() == Some(&path) {
+            self.confirm_decode_loss().map_err(SaveError::Refused)?;
+        }
         self.confirm_lossy(encoding).map_err(SaveError::Refused)?;
         if trim_trailing {
             self.trim_trailing_whitespace();
@@ -564,6 +635,8 @@ impl Document {
                 self.disk_size_bytes = meta.bytes_written;
                 self.last_mtime = meta.mtime;
                 self.externally_modified = false;
+                // The file on disk now holds exactly this text
+                self.decode_lossy = false;
                 if t.is_save_as {
                     self.file_path = Some(t.path.clone());
                     self.title_override = None;

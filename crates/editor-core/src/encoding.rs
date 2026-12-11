@@ -536,6 +536,10 @@ fn decode_utf32(bytes: &[u8], le: bool) -> (String, bool) {
             had_errors = true;
         }
     }
+    // A truncated final unit is shown, like a stray trailing byte in UTF-16
+    if had_errors && !bytes.len().is_multiple_of(4) {
+        out.push('\u{FFFD}');
+    }
     (out, had_errors)
 }
 

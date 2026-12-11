@@ -5,7 +5,7 @@ use cosmic_text::{
 };
 use editor_core::{HighlightSpan, Rgba};
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -47,6 +47,13 @@ pub struct Canvas<'a> {
     pub pixels: &'a mut [u32],
     pub width: i32,
     pub clip: Rect,
+    /// Whether blinking carets are in their "on" phase.
+    pub caret_on: bool,
+    /// Every blinking-caret rectangle of the frame (already clipped), drawn or not, so a blink can
+    /// repaint just those pixels.
+    pub blink_marks: Vec<(Rect, Rgba)>,
+    /// Caret of the input that receives typed text, for placing the input-method window.
+    pub ime_spot: Option<Rect>,
 }
 
 impl<'a> Canvas<'a> {
@@ -57,6 +64,20 @@ impl<'a> Canvas<'a> {
             pixels,
             width: w,
             clip: Rect::new(0, 0, w, h),
+            caret_on: true,
+            blink_marks: Vec::new(),
+            ime_spot: None,
+        }
+    }
+
+    /// Part of a blinking caret: recorded for blink-only repaints, drawn when `caret_on`.
+    pub fn caret_rect(&mut self, rect: Rect, color: Rgba) {
+        let visible = rect.intersect(self.clip);
+        if visible.w > 0 && visible.h > 0 {
+            self.blink_marks.push((visible, color));
+        }
+        if self.caret_on {
+            self.fill_rect(rect, color);
         }
     }
 

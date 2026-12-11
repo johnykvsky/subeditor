@@ -62,8 +62,20 @@ pub struct Transaction {
     pub timestamp: Instant,
 }
 
-/// Unlimited transactional Undo/Redo stack with exact clean/dirty save-point tracking
-/// (including non-blocking background saves while the user continues typing).
+/// Default cap on the text held by undo + redo, so a long session of large Replace Alls can't
+/// grow memory without bound. The newest step is always kept, whatever its size.
+pub const DEFAULT_UNDO_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
+fn tx_bytes(tx: &Transaction) -> usize {
+    tx.ops
+        .iter()
+        .map(|op| op.removed.len() + op.inserted.len())
+        .sum()
+}
+
+/// Transactional Undo/Redo stack with exact clean/dirty save-point tracking (including
+/// non-blocking background saves while the user continues typing). The oldest steps are dropped
+/// once the stored text exceeds a byte budget.
 #[derive(Debug, Clone)]
 pub struct UndoHistory {
     undo_stack: Vec<Transaction>,
@@ -76,6 +88,9 @@ pub struct UndoHistory {
     pending_save_state_id: Option<u64>,
     next_tx_id: u64,
     coalesce_window: Duration,
+    /// Bytes of text held by both stacks.
+    stored_bytes: usize,
+    budget_bytes: usize,
 }
 
 impl Default for UndoHistory {
@@ -93,7 +108,34 @@ impl UndoHistory {
             pending_save_state_id: None,
             next_tx_id: 1,
             coalesce_window: Duration::from_millis(650),
+            stored_bytes: 0,
+            budget_bytes: DEFAULT_UNDO_BUDGET_BYTES,
         }
+    }
+
+    /// Cap the text kept for undo/redo, dropping the oldest steps when over it.
+    pub fn set_budget_bytes(&mut self, budget: usize) {
+        self.budget_bytes = budget;
+        self.enforce_budget();
+    }
+
+    /// Bytes of text currently held for undo/redo.
+    pub fn stored_bytes(&self) -> usize {
+        self.stored_bytes
+    }
+
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    fn enforce_budget(&mut self) {
+        let mut drop = 0;
+        while self.stored_bytes > self.budget_bytes && drop + 1 < self.undo_stack.len() {
+            self.stored_bytes -= tx_bytes(&self.undo_stack[drop]);
+            drop += 1;
+        }
+        // Dropping the oldest steps leaves the newest state id (and so dirty tracking) unchanged
+        self.undo_stack.drain(..drop);
     }
 
     pub fn current_state_id(&self) -> u64 {
@@ -140,6 +182,7 @@ impl UndoHistory {
     pub fn clear(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.stored_bytes = 0;
         self.save_state_id = Some(0);
         self.pending_save_state_id = None;
     }
@@ -157,6 +200,8 @@ impl UndoHistory {
         if tx.ops.is_empty() {
             return;
         }
+        let dropped_redo: usize = self.redo_stack.iter().map(tx_bytes).sum();
+        self.stored_bytes -= dropped_redo;
         self.redo_stack.clear();
 
         // Try coalescing rapid single-cursor character inserts / overwrites / backspaces
@@ -227,10 +272,12 @@ impl UndoHistory {
                     };
 
                     if merged {
+                        self.stored_bytes += tx_bytes(&tx);
                         last.id = self.next_tx_id;
                         self.next_tx_id += 1;
                         last.after = tx.after;
                         last.timestamp = tx.timestamp;
+                        self.enforce_budget();
                         return;
                     }
                 }
@@ -239,7 +286,9 @@ impl UndoHistory {
 
         tx.id = self.next_tx_id;
         self.next_tx_id += 1;
+        self.stored_bytes += tx_bytes(&tx);
         self.undo_stack.push(tx);
+        self.enforce_budget();
     }
 
     /// Undo the latest transaction, mutating `buffer`. Returns the restored `SelectionSet` and the
@@ -352,5 +401,45 @@ mod tests {
         };
         assert_eq!(ins.map(2, false), 2);
         assert_eq!(ins.map(2, true), 6);
+    }
+
+    fn insert_tx(hist: &mut UndoHistory, buf: &mut TextBuffer, at: usize, text: &str) {
+        buf.insert(at, text);
+        hist.push(Transaction {
+            id: 0,
+            ops: vec![EditOp {
+                start: at,
+                removed: String::new(),
+                inserted: text.into(),
+            }],
+            before: SelectionSet::single(at),
+            after: SelectionSet::single(at + text.chars().count()),
+            merge_kind: None,
+            timestamp: Instant::now(),
+        });
+    }
+
+    #[test]
+    fn test_budget_drops_oldest_steps_but_keeps_newest() {
+        let mut buf = TextBuffer::new();
+        let mut hist = UndoHistory::new();
+        hist.set_budget_bytes(10);
+        for _ in 0..5 {
+            insert_tx(&mut hist, &mut buf, 0, "abcd");
+        }
+        assert_eq!(hist.undo_depth(), 2);
+        assert_eq!(hist.stored_bytes(), 8);
+        assert!(hist.is_dirty());
+
+        // A single step bigger than the budget is still undoable
+        insert_tx(&mut hist, &mut buf, 0, "0123456789ABCDEF");
+        assert_eq!(hist.undo_depth(), 1);
+        hist.undo(&mut buf);
+        assert_eq!(buf.to_string_full(), "abcd".repeat(5));
+
+        // Undone steps count until a new edit discards them
+        assert_eq!(hist.stored_bytes(), 16);
+        insert_tx(&mut hist, &mut buf, 0, "x");
+        assert_eq!(hist.stored_bytes(), 1);
     }
 }

@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
-use crate::async_io::{finalize_loaded_payload, AsyncLoadKind};
+use crate::async_io::{finalize_loaded_payload, guard_panic, AsyncLoadKind};
 use crate::config::{session_path, Settings};
 use crate::document::Document;
 use crate::encoding::{EncodingId, LineEnding};
@@ -266,7 +266,11 @@ impl SessionJob {
     pub fn run(self) -> SessionJobResult {
         let mut newest = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         let skipped = *newest > self.id;
-        let result = if skipped { Ok(()) } else { self.write() };
+        let result = if skipped {
+            Ok(())
+        } else {
+            guard_panic(|| self.write()).unwrap_or_else(|msg| Err(io::Error::other(msg)))
+        };
         if result.is_ok() && !skipped {
             *newest = self.id;
         }

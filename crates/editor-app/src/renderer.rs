@@ -19,6 +19,10 @@ pub fn render_frame(
 ) {
     let theme = state.theme.clone();
     canvas.clear(theme.editor_bg);
+    // Carets are placed (and recorded) whenever they could show; `caret_on` decides the phase
+    canvas.caret_on = caret_visible;
+    canvas.blink_marks.clear();
+    canvas.ime_spot = None;
 
     render_menu_bar(canvas, text_engine, state, menu_state, layout, mouse_pos);
     render_tab_bar(canvas, text_engine, state, layout, mouse_pos);
@@ -27,10 +31,7 @@ pub fn render_frame(
         text_engine,
         state,
         layout,
-        caret_visible
-            && !find_focused
-            && !menu_state.has_any_popup()
-            && state.confirm_close.is_none(),
+        !find_focused && !menu_state.has_any_popup() && state.confirm_close.is_none(),
     );
     if state.find.visible {
         render_find_panel(
@@ -38,15 +39,12 @@ pub fn render_frame(
             text_engine,
             state,
             layout,
-            caret_visible
-                && find_focused
-                && !menu_state.has_any_popup()
-                && state.confirm_close.is_none(),
+            find_focused && !menu_state.has_any_popup() && state.confirm_close.is_none(),
         );
     }
     render_status_bar(canvas, text_engine, state, layout, mouse_pos);
     if state.palette.visible {
-        render_palette(canvas, text_engine, state, layout, caret_visible);
+        render_palette(canvas, text_engine, state, layout, true);
     }
     if menu_state.is_open() {
         render_menu_dropdowns(canvas, text_engine, state, menu_state, layout, mouse_pos);
@@ -718,6 +716,7 @@ fn render_editor_viewport(
 
             // 6. Multi-cursor carets
             if caret_visible && !state.palette.visible {
+                let primary = selections.primary();
                 for sel in selections.selections() {
                     let h = sel.head;
                     let on_row = if row.is_continuation {
@@ -728,6 +727,10 @@ fn render_editor_viewport(
                     if on_row {
                         let col = h - line_start_char;
                         let cx = col_to_x(col);
+                        if *sel == primary {
+                            c.ime_spot =
+                                Some(Rect::new(cx, row_y, layout.char_width as i32, row_h));
+                        }
                         if state.overwrite_mode {
                             let next_char = if h < row_end_char {
                                 state
@@ -747,9 +750,9 @@ fn render_editor_viewport(
                             let fill_alpha = if theme.is_dark { 85 } else { 65 };
                             let block_col =
                                 Rgba::rgba(theme.caret.r, theme.caret.g, theme.caret.b, fill_alpha);
-                            c.fill_rect(Rect::new(cx, row_y + 1, cell_w, row_h - 2), block_col);
+                            c.caret_rect(Rect::new(cx, row_y + 1, cell_w, row_h - 2), block_col);
                             let bar_h = layout.px(2.0).max(2);
-                            c.fill_rect(
+                            c.caret_rect(
                                 Rect::new(
                                     cx,
                                     (row_y + row_h - 1 - bar_h).max(row_y + 1),
@@ -760,7 +763,7 @@ fn render_editor_viewport(
                             );
                         } else {
                             let cw = layout.px(2.0).max(2);
-                            c.fill_rect(Rect::new(cx, row_y + 1, cw, row_h - 2), theme.caret);
+                            c.caret_rect(Rect::new(cx, row_y + 1, cw, row_h - 2), theme.caret);
                         }
                     }
                 }
@@ -1110,14 +1113,21 @@ fn draw_mini_input(
             );
             if focused && caret_visible {
                 let cx = text_clip.x + (input.cursor as f32 * cw).round() as i32;
-                c.fill_rect(
+                c.ime_spot = Some(Rect::new(cx, rect.y + 4, cw as i32, rect.h - 8));
+                c.caret_rect(
                     Rect::new(cx, rect.y + 4, layout.px(2.0).max(2), rect.h - 8),
                     t.caret,
                 );
             }
         }
         if display.is_empty() && focused && caret_visible {
-            c.fill_rect(
+            c.ime_spot = Some(Rect::new(
+                text_clip.x,
+                rect.y + 4,
+                layout.px(8.0),
+                rect.h - 8,
+            ));
+            c.caret_rect(
                 Rect::new(text_clip.x, rect.y + 4, layout.px(2.0).max(2), rect.h - 8),
                 t.caret,
             );
@@ -1234,7 +1244,7 @@ fn render_status_bar(
                 }
             }
             StatusPillId::LineEnding => doc.line_ending.display_name().to_string(),
-            StatusPillId::Encoding => doc.encoding.short_name().to_string(),
+            StatusPillId::Encoding => doc.encoding_label(),
             StatusPillId::Syntax => doc.syntax_name.clone(),
         };
         let fg = if is_ovr_active {
@@ -1442,7 +1452,7 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use editor_core::{Command, PaletteMode};
+    use editor_core::{Command, PaletteMode, Selection, SelectionSet};
 
     #[test]
     fn test_headless_render_all_ui_states() {
@@ -1572,5 +1582,69 @@ mod tests {
                 (500.0, 320.0),
             );
         }
+    }
+
+    /// A blink repaint (last frame without carets + the recorded caret rects) must look exactly
+    /// like rendering the whole frame with carets on, for every kind of caret.
+    #[test]
+    fn caret_overlay_matches_a_full_render() {
+        editor_core::test_support::isolate_config_dir();
+        let mut state = EditorState::new(&[]);
+        state
+            .active_doc_mut()
+            .insert_text("alpha beta\n\tgamma 日本\ndelta\n", None);
+        // Three carets, one after a wide character
+        state.active_doc_mut().selections = SelectionSet::from_vec(
+            vec![
+                Selection::caret(3),
+                Selection::range(11, 14),
+                Selection::caret(19),
+            ],
+            0,
+        );
+        let mut text_engine = TextEngine::new();
+        let (w, h) = (800usize, 500usize);
+        let menu = MenuState::default();
+        let char_w = text_engine.measure_mono_cell("monospace", 14.0);
+
+        let mut check = |state: &mut EditorState, find_focused: bool, what: &str| {
+            let layout = UiLayout::compute(state, &menu, w as i32, h as i32, 1.0, char_w);
+            let mut render = |on: bool, out: &mut Vec<u32>| {
+                let mut canvas = Canvas::new(out, w, h);
+                render_frame(
+                    &mut canvas,
+                    &mut text_engine,
+                    state,
+                    &menu,
+                    &layout,
+                    on,
+                    find_focused,
+                    (0.0, 0.0),
+                );
+                (canvas.blink_marks.clone(), canvas.ime_spot)
+            };
+            let mut full = vec![0u32; w * h];
+            let (marks_on, _) = render(true, &mut full);
+            let mut base = vec![0u32; w * h];
+            let (marks, spot) = render(false, &mut base);
+            assert!(!marks.is_empty(), "{what}: carets recorded");
+            assert_eq!(marks, marks_on, "{what}: same carets either phase");
+            assert!(spot.is_some(), "{what}: input-method spot");
+            assert_ne!(base, full, "{what}: carets visible in the full render");
+            let mut canvas = Canvas::new(&mut base, w, h);
+            for &(r, c) in &marks {
+                canvas.fill_rect(r, c);
+            }
+            assert!(base == full, "{what}: overlay differs from a full render");
+        };
+
+        check(&mut state, false, "insert carets");
+        state.execute_command(Command::ToggleOverwrite);
+        check(&mut state, false, "overwrite carets");
+        state.open_find_panel(false);
+        state.find.find_input.set_text("ga".into());
+        check(&mut state, true, "find input caret");
+        state.open_palette(PaletteMode::Commands);
+        check(&mut state, false, "palette caret");
     }
 }

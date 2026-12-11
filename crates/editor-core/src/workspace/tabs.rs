@@ -142,17 +142,7 @@ impl EditorState {
             &self.theme.syntax_theme_name,
         ) {
             Ok(doc) => {
-                let info = format!(
-                    "Opened {} ({}, {}{})",
-                    doc.display_title(),
-                    doc.encoding.short_name(),
-                    doc.line_ending.display_name(),
-                    if doc.is_large_file {
-                        ", Large File Mode"
-                    } else {
-                        ""
-                    }
-                );
+                let info = doc.opened_message();
                 self.insert_document(doc);
                 self.record_recent(canonical);
                 self.set_status(info);

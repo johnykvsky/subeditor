@@ -362,3 +362,112 @@ fn large_restored_tabs_load_in_the_background() {
     );
     let _ = fs::remove_file(&path);
 }
+
+/// Set (or read) a `user.` extended attribute; `None` where the filesystem doesn't support them.
+#[cfg(target_os = "linux")]
+fn user_xattr(path: &Path, set: Option<&[u8]>) -> Option<Vec<u8>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let name = CString::new("user.subnotepad_test").unwrap();
+    // SAFETY: NUL-terminated strings and a live buffer of the given length
+    unsafe {
+        if let Some(v) = set {
+            let rc = libc::setxattr(
+                c_path.as_ptr(),
+                name.as_ptr(),
+                v.as_ptr().cast(),
+                v.len(),
+                0,
+            );
+            return (rc == 0).then(|| v.to_vec());
+        }
+        let mut buf = vec![0u8; 256];
+        let n = libc::getxattr(
+            c_path.as_ptr(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        );
+        (n >= 0).then(|| buf[..n as usize].to_vec())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn saving_keeps_extended_attributes() {
+    let _g = isolated();
+    let path = temp_path("xattr.txt");
+    fs::write(&path, "original").unwrap();
+    if user_xattr(&path, Some(b"label")).is_none() {
+        eprintln!("skipped: no user xattrs on this filesystem");
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    let mut state = open(&path);
+    state.active_doc_mut().insert_text("new ", None);
+    state.active_doc_mut().save(false).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new original");
+    assert_eq!(user_xattr(&path, None).as_deref(), Some(&b"label"[..]));
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn saving_over_undecodable_bytes_asks_first() {
+    let _g = isolated();
+    let path = temp_path("undecodable.txt");
+    // Valid Shift-JIS lead byte followed by an invalid trail byte
+    fs::write(&path, b"ok \x81\x20 end").unwrap();
+    let mut state = open(&path);
+    let settings = state.settings.clone();
+    state
+        .active_doc_mut()
+        .reopen_with_encoding(EncodingId::ShiftJis, &settings)
+        .unwrap();
+    assert!(state.active_doc().decode_lossy);
+    state.active_doc_mut().insert_text("x", None);
+
+    assert!(state.active_doc_mut().save(false).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"ok \x81\x20 end");
+    // Repeating confirms; afterwards the file matches the text again
+    state.active_doc_mut().save(false).unwrap();
+    assert!(!state.active_doc().decode_lossy);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn crash_backup_of_a_secondary_window_writes_recovery_files() {
+    let _g = isolated();
+    let mut state = EditorState::new_with_options(&[], false);
+    state.persists_session = false;
+    state.active_doc_mut().insert_text("rescue me", None);
+    let files = state.emergency_backup().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(fs::read_to_string(&files[0]).unwrap(), "rescue me");
+}
+
+#[test]
+fn external_changes_are_checked_off_the_ui_thread() {
+    let _g = isolated();
+    let path = temp_path("bg_check.txt");
+    fs::write(&path, "before").unwrap();
+    let (mut state, rx) = open_async(&path);
+    pump_until(&mut state, &rx, |s| s.active_doc().loading.is_none());
+    change_outside(&path, "after");
+
+    // Only starts the check; a second call while it runs starts nothing more
+    assert!(!state.check_external_modifications());
+    assert!(!state.check_external_modifications());
+    assert_eq!(state.active_doc().buffer.to_string_full(), "before");
+    pump_until(&mut state, &rx, |s| {
+        s.active_doc().buffer.to_string_full() == "after"
+    });
+
+    // With unsaved edits the tab is flagged instead of reloaded
+    state.active_doc_mut().insert_text("mine ", None);
+    change_outside(&path, "third");
+    state.check_external_modifications();
+    pump_until(&mut state, &rx, |s| s.active_doc().externally_modified);
+    assert_eq!(state.active_doc().buffer.to_string_full(), "mine after");
+    let _ = fs::remove_file(&path);
+}

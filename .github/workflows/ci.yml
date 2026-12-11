@@ -40,3 +40,21 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+  bench:
+    name: Performance budgets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Opens, searches, edits, saves and Replace-Alls large generated files; fails when an
+      # operation takes many times longer than it should
+      - name: Benchmark
+        run: cargo run --release --locked -p editor-core --example bench -- --check
