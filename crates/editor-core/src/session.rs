@@ -2,18 +2,21 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
-use crate::buffer::TextBuffer;
+use crate::async_io::{finalize_loaded_payload, AsyncLoadKind};
 use crate::config::{session_path, Settings};
 use crate::document::Document;
 use crate::encoding::{EncodingId, LineEnding};
 use crate::selection::SelectionSet;
 use crate::syntax::SyntaxManager;
+use crate::workspace::ASYNC_LOAD_MIN_BYTES;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedTab {
@@ -42,7 +45,8 @@ pub struct SessionData {
 
 /// Writes the session so that an interrupted or failed write never destroys the previous one:
 /// new snapshots go to new files, `session.json` is replaced atomically, and only then are
-/// unreferenced snapshots removed.
+/// unreferenced snapshots removed. Writing can run on a background thread (`prepare` + `run` +
+/// `commit`); jobs never interleave and an older job never overwrites a newer one.
 #[derive(Default)]
 pub struct SessionWriter {
     /// Document id -> (buffer version, snapshot file), so unchanged buffers aren't rewritten.
@@ -50,6 +54,33 @@ pub struct SessionWriter {
     saved_fingerprint: Option<u64>,
     failed: bool,
     next_seq: u64,
+    next_job: u64,
+    committed_job: u64,
+    in_flight: Option<u64>,
+    /// Id of the newest job written to disk; locked for the whole write.
+    disk: Arc<Mutex<u64>>,
+}
+
+/// A session snapshot ready to be written, possibly on another thread.
+pub struct SessionJob {
+    id: u64,
+    disk: Arc<Mutex<u64>>,
+    base_dir: PathBuf,
+    /// Snapshot files to create, with the text to put in them.
+    writes: Vec<(PathBuf, Rope)>,
+    snapshots: HashMap<u64, (u64, PathBuf)>,
+    json: String,
+    fingerprint: u64,
+}
+
+#[derive(Debug)]
+pub struct SessionJobResult {
+    id: u64,
+    /// A newer job had already been written, so this one wrote nothing.
+    skipped: bool,
+    result: io::Result<()>,
+    snapshots: HashMap<u64, (u64, PathBuf)>,
+    fingerprint: u64,
 }
 
 impl SessionWriter {
@@ -63,8 +94,13 @@ impl SessionWriter {
         self.failed
     }
 
+    /// A background write has been started and not yet committed.
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
     /// Save open tabs, cursor/scroll positions, recent files, and unsaved/dirty snapshots
-    /// (Hot Exit) under `base_dir`.
+    /// (Hot Exit) under `base_dir`, on the calling thread.
     pub fn save(
         &mut self,
         base_dir: &Path,
@@ -73,39 +109,41 @@ impl SessionWriter {
         recent_files: &[PathBuf],
         hot_exit_enabled: bool,
     ) -> io::Result<()> {
-        let result = self.write(
+        let job = self.prepare(
             base_dir,
             documents,
             active_tab,
             recent_files,
             hot_exit_enabled,
-        );
-        self.failed = result.is_err();
-        if result.is_ok() {
-            self.saved_fingerprint = Some(fingerprint(documents, active_tab));
-        }
-        result
+        )?;
+        self.commit(job.run())
     }
 
-    fn write(
+    /// Capture everything to write; text is snapshotted in $O(1)$ per buffer.
+    pub fn prepare(
         &mut self,
         base_dir: &Path,
         documents: &[Document],
         active_tab: usize,
         recent_files: &[PathBuf],
         hot_exit_enabled: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<SessionJob> {
         let dir = base_dir.join("hot_exit");
-        fs::create_dir_all(&dir)?;
-
         let mut open_tabs = Vec::new();
         let mut snapshots = HashMap::new();
+        let mut writes = Vec::new();
         if hot_exit_enabled {
             for doc in documents {
                 if doc.read_only && doc.file_path.is_none() {
                     continue; // Don't persist ephemeral reference tabs like Default Settings
                 }
-                let (line, col) = doc.buffer.char_to_line_col(doc.selections.primary().head);
+                let (line, col) = match doc.pending_goto {
+                    // Still loading: keep the position it will jump to, not the empty placeholder's
+                    Some((l, c)) if doc.loading.is_some() => {
+                        (l.saturating_sub(1), c.unwrap_or(1).saturating_sub(1))
+                    }
+                    _ => doc.buffer.char_to_line_col(doc.selections.primary().head),
+                };
                 let mut hot_file = None;
                 let should_snapshot =
                     doc.is_dirty() || (doc.file_path.is_none() && !doc.buffer.is_empty());
@@ -116,7 +154,7 @@ impl SessionWriter {
                         }
                         _ => {
                             let path = self.new_snapshot_path(&dir);
-                            write_atomic(&path, doc.buffer.to_string_full().as_bytes())?;
+                            writes.push((path.clone(), doc.buffer.rope().clone()));
                             path
                         }
                     };
@@ -152,9 +190,105 @@ impl SessionWriter {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
         };
-        let json = serde_json::to_string_pretty(&data)?;
-        write_atomic(&base_dir.join("session.json"), json.as_bytes())?;
-        self.snapshots = snapshots;
+        let json = match serde_json::to_string_pretty(&data) {
+            Ok(j) => j,
+            Err(e) => {
+                self.failed = true;
+                return Err(e.into());
+            }
+        };
+        self.next_job += 1;
+        Ok(SessionJob {
+            id: self.next_job,
+            disk: self.disk.clone(),
+            base_dir: base_dir.to_path_buf(),
+            writes,
+            snapshots,
+            json,
+            fingerprint: fingerprint(documents, active_tab),
+        })
+    }
+
+    /// Like `prepare`, for a job that will run on another thread.
+    pub fn prepare_background(
+        &mut self,
+        base_dir: &Path,
+        documents: &[Document],
+        active_tab: usize,
+        recent_files: &[PathBuf],
+        hot_exit_enabled: bool,
+    ) -> io::Result<SessionJob> {
+        let job = self.prepare(
+            base_dir,
+            documents,
+            active_tab,
+            recent_files,
+            hot_exit_enabled,
+        )?;
+        self.in_flight = Some(job.id);
+        Ok(job)
+    }
+
+    /// Record the outcome of a job. Outcomes older than one already recorded are ignored.
+    pub fn commit(&mut self, r: SessionJobResult) -> io::Result<()> {
+        if self.in_flight == Some(r.id) {
+            self.in_flight = None;
+        }
+        if r.skipped || r.id <= self.committed_job {
+            return Ok(());
+        }
+        self.committed_job = r.id;
+        self.failed = r.result.is_err();
+        if r.result.is_ok() {
+            self.snapshots = r.snapshots;
+            self.saved_fingerprint = Some(r.fingerprint);
+        }
+        r.result
+    }
+
+    /// A file name no earlier run can have used, so existing snapshots are never overwritten.
+    fn new_snapshot_path(&mut self, dir: &Path) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        self.next_seq += 1;
+        dir.join(format!(
+            "tab_{nanos}_{}_{}.txt",
+            std::process::id(),
+            self.next_seq
+        ))
+    }
+}
+
+impl SessionJob {
+    /// Write the job to disk (blocking).
+    pub fn run(self) -> SessionJobResult {
+        let mut newest = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        let skipped = *newest > self.id;
+        let result = if skipped { Ok(()) } else { self.write() };
+        if result.is_ok() && !skipped {
+            *newest = self.id;
+        }
+        drop(newest);
+        SessionJobResult {
+            id: self.id,
+            skipped,
+            result,
+            snapshots: self.snapshots,
+            fingerprint: self.fingerprint,
+        }
+    }
+
+    fn write(&self) -> io::Result<()> {
+        let dir = self.base_dir.join("hot_exit");
+        fs::create_dir_all(&dir)?;
+        for (path, rope) in &self.writes {
+            write_atomic(path, |w| rope.write_to(w))?;
+        }
+        write_atomic(&self.base_dir.join("session.json"), |w| {
+            w.write_all(self.json.as_bytes())
+        })?;
 
         // The new session is committed; snapshots it doesn't reference are now stale
         if let Ok(entries) = fs::read_dir(&dir) {
@@ -170,20 +304,6 @@ impl SessionWriter {
             }
         }
         Ok(())
-    }
-
-    /// A file name no earlier run can have used, so existing snapshots are never overwritten.
-    fn new_snapshot_path(&mut self, dir: &Path) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        self.next_seq += 1;
-        dir.join(format!(
-            "tab_{nanos}_{}_{}.txt",
-            std::process::id(),
-            self.next_seq
-        ))
     }
 }
 
@@ -206,14 +326,18 @@ fn fingerprint(documents: &[Document], active_tab: usize) -> u64 {
     h.finish()
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_atomic(
+    path: &Path,
+    fill: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     let result = File::create(&tmp)
-        .and_then(|mut f| {
-            f.write_all(bytes)?;
-            f.sync_data()
+        .and_then(|f| {
+            let mut w = BufWriter::new(f);
+            fill(&mut w)?;
+            w.into_inner().map_err(|e| e.into_error())?.sync_data()
         })
         .and_then(|()| fs::rename(&tmp, path));
     if result.is_err() {
@@ -222,101 +346,129 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-/// Restore saved session tabs & recent files on startup.
+/// What `load_session` restored.
+#[derive(Default)]
+pub struct RestoredSession {
+    pub documents: Vec<Document>,
+    pub active_tab: usize,
+    pub recent_files: Vec<PathBuf>,
+    /// Ids of placeholder tabs whose file still has to be loaded in the background.
+    pub deferred_loads: Vec<u64>,
+}
+
+/// Restore saved session tabs & recent files on startup. With `defer_large`, tabs for files of
+/// at least `ASYNC_LOAD_MIN_BYTES` come back as empty placeholders listed in `deferred_loads`,
+/// so startup never waits on reading them.
 pub fn load_session(
     next_id: &mut u64,
     settings: &Settings,
     syntax_mgr: &SyntaxManager,
     theme_syntax_name: &str,
-) -> (Vec<Document>, usize, Vec<PathBuf>) {
+    defer_large: bool,
+) -> RestoredSession {
     let Ok(raw) = fs::read_to_string(session_path()) else {
-        return (Vec::new(), 0, Vec::new());
+        return RestoredSession::default();
     };
     let Ok(data) = serde_json::from_str::<SessionData>(&raw) else {
-        return (Vec::new(), 0, Vec::new());
+        return RestoredSession::default();
     };
 
-    let recent_files: Vec<PathBuf> = data
-        .recent_files
-        .into_iter()
-        .take(settings.recent_files_limit)
-        .map(PathBuf::from)
-        .collect();
-
+    let mut restored = RestoredSession {
+        recent_files: data
+            .recent_files
+            .into_iter()
+            .take(settings.recent_files_limit)
+            .map(PathBuf::from)
+            .collect(),
+        ..Default::default()
+    };
     if !settings.hot_exit {
-        return (Vec::new(), 0, recent_files);
+        return restored;
     }
 
-    let mut docs = Vec::new();
     for tab in data.open_tabs {
         let id = *next_id;
         *next_id += 1;
 
-        let mut doc = if let Some(ref p_str) = tab.path {
+        let snapshot = tab
+            .hot_exit_file
+            .as_ref()
+            .and_then(|snap| fs::read_to_string(snap).ok());
+        let mut doc = if let Some(content) = snapshot {
+            // Unsaved text wins; the file on disk isn't read at all
+            restore_snapshot(id, &tab, content, settings, syntax_mgr, theme_syntax_name)
+        } else if let Some(ref p_str) = tab.path {
             let p = PathBuf::from(p_str);
-            if p.exists() {
-                match Document::open_from_path(
-                    id,
-                    p.clone(),
-                    settings,
-                    syntax_mgr,
-                    theme_syntax_name,
-                ) {
-                    Ok(d) => d,
-                    // Keep the tab if it has unsaved text, even though the file can't be read
-                    Err(_) if tab.hot_exit_file.is_some() => {
-                        let mut d = Document::new_untitled(id, settings, theme_syntax_name);
-                        d.file_path = Some(p);
-                        d
-                    }
-                    Err(_) => continue,
-                }
-            } else if tab.hot_exit_file.is_some() {
+            let size = match fs::metadata(&p) {
+                Ok(m) if m.is_file() => m.len(),
+                _ => continue,
+            };
+            if defer_large && size >= ASYNC_LOAD_MIN_BYTES {
                 let mut d = Document::new_untitled(id, settings, theme_syntax_name);
                 d.file_path = Some(p);
+                d.pending_goto = Some((tab.cursor_line + 1, Some(tab.cursor_col + 1)));
+                restored.deferred_loads.push(id);
                 d
             } else {
-                continue;
-            }
-        } else {
-            Document::new_untitled(id, settings, theme_syntax_name)
-        };
-
-        // Overlay unsaved Hot Exit buffer contents if present
-        if let Some(ref snap) = tab.hot_exit_file {
-            if let Ok(content) = fs::read_to_string(snap) {
-                doc.buffer = TextBuffer::from_str(&content);
-                doc.encoding = tab.encoding;
-                doc.line_ending = tab.line_ending;
-                let syn = if settings.syntax_highlighting {
-                    if tab.syntax_name == "Plain Text" {
-                        let head = doc
-                            .buffer
-                            .slice_to_string(0, doc.buffer.len_chars().min(2048));
-                        syntax_mgr.detect_syntax(doc.file_path.as_deref(), &head)
-                    } else {
-                        tab.syntax_name.clone()
-                    }
-                } else {
-                    "Plain Text".to_string()
-                };
-                doc.set_syntax(syn, theme_syntax_name);
-                if tab.is_dirty || doc.file_path.is_none() {
-                    doc.history.mark_dirty_always();
-                    if tab.disk_mtime.is_some() {
-                        doc.last_mtime = tab.disk_mtime;
-                    }
+                match Document::open_from_path(id, p, settings, syntax_mgr, theme_syntax_name) {
+                    Ok(d) => d,
+                    Err(_) => continue,
                 }
             }
-        }
+        } else {
+            continue;
+        };
 
-        let pos = doc.buffer.line_col_to_char(tab.cursor_line, tab.cursor_col);
-        doc.selections = SelectionSet::single(pos);
+        if doc.pending_goto.is_none() {
+            let pos = doc.buffer.line_col_to_char(tab.cursor_line, tab.cursor_col);
+            doc.selections = SelectionSet::single(pos);
+        }
         doc.scroll_y = tab.scroll_y;
         doc.pinned = tab.pinned;
-        docs.push(doc);
+        restored.documents.push(doc);
     }
 
-    let active = data.active_tab.min(docs.len().saturating_sub(1));
-    (docs, active, recent_files)
+    restored.active_tab = data
+        .active_tab
+        .min(restored.documents.len().saturating_sub(1));
+    restored
+}
+
+/// Rebuild a tab from its Hot Exit snapshot.
+fn restore_snapshot(
+    id: u64,
+    tab: &SavedTab,
+    content: String,
+    settings: &Settings,
+    syntax_mgr: &SyntaxManager,
+    theme_syntax_name: &str,
+) -> Document {
+    let path = tab.path.as_ref().map(PathBuf::from);
+    let meta = path.as_ref().and_then(|p| fs::metadata(p).ok());
+    let mut doc = Document::new_untitled(id, settings, theme_syntax_name);
+    doc.file_path = path.clone();
+    let payload = finalize_loaded_payload(
+        Rope::from_str(&content),
+        tab.encoding,
+        tab.line_ending,
+        false,
+        meta.as_ref().map_or(0, |m| m.len()),
+        meta.and_then(|m| m.modified().ok()),
+        settings.large_file_threshold_mb,
+        settings.detect_indentation,
+    );
+    let syntax = if settings.syntax_highlighting && tab.syntax_name != "Plain Text" {
+        tab.syntax_name.clone()
+    } else {
+        Document::initial_syntax(settings, syntax_mgr, path.as_deref(), &payload)
+    };
+    doc.apply_load(payload, AsyncLoadKind::InitialOpen, settings);
+    doc.set_syntax(syntax, theme_syntax_name);
+    if tab.is_dirty || doc.file_path.is_none() {
+        doc.history.mark_dirty_always();
+        if tab.disk_mtime.is_some() {
+            doc.last_mtime = tab.disk_mtime;
+        }
+    }
+    doc
 }

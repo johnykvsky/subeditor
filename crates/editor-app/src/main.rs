@@ -139,6 +139,23 @@ enum DragMode {
     },
 }
 
+/// Modifier keys held during a key press (`ctrl` includes the Super / Cmd key).
+#[derive(Clone, Copy)]
+struct KeyMods {
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+}
+
+/// A mouse button press at a window position.
+#[derive(Clone, Copy)]
+struct Click {
+    button: MouseButton,
+    x: f32,
+    y: f32,
+    mods: KeyMods,
+}
+
 struct EditorApp {
     state: EditorState,
     window: Option<Rc<Window>>,
@@ -153,6 +170,8 @@ struct EditorApp {
     last_click_pos: (f32, f32),
     click_count: u8,
     caret_visible: bool,
+    /// The window has keyboard focus; the caret only blinks (and wakes the loop) while it does.
+    window_focused: bool,
     find_has_focus: bool,
     pending_scroll_to_cursor: bool,
     last_caret_toggle: Instant,
@@ -171,8 +190,6 @@ impl EditorApp {
     ) -> Self {
         let has_cli_targets = !initial_req.files.is_empty();
         let cold_wait = initial_req.wait;
-        let mut state = EditorState::new_with_options(&[], is_primary_instance);
-
         // Non-blocking background load / save / search results wake the event loop via this sink
         let sink_proxy = std::sync::Mutex::new(proxy.clone());
         let async_sink: AsyncSink = Arc::new(move |ev| {
@@ -180,7 +197,7 @@ impl EditorApp {
                 let _ = p.send_event(AppEvent::Async(ev));
             }
         });
-        state.set_async_sink(async_sink);
+        let mut state = EditorState::new_with_sink(&[], is_primary_instance, Some(async_sink));
         state.persists_session = is_primary_instance;
         let initial_wait_tok: Option<Arc<dyn Send + Sync>> =
             if cold_wait { Some(Arc::new(())) } else { None };
@@ -228,6 +245,7 @@ impl EditorApp {
             last_click_pos: (0.0, 0.0),
             click_count: 0,
             caret_visible: true,
+            window_focused: true,
             find_has_focus: false,
             pending_scroll_to_cursor: has_cli_targets,
             last_caret_toggle: Instant::now(),
@@ -242,6 +260,7 @@ impl EditorApp {
     fn check_auto_exit_after_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.exit_when_waited_closed
             && !self.state.has_any_waited_tabs()
+            && !self.state.any_save_in_flight()
             && self.state.confirm_close.is_none()
             && self.state.can_exit_without_prompt()
         {
@@ -359,143 +378,186 @@ impl EditorApp {
             }
             self.menu_state.close();
         }
-        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
-        let shift = self.modifiers.shift_key();
-        let alt = self.modifiers.alt_key();
+        let mods = KeyMods {
+            ctrl: self.modifiers.control_key() || self.modifiers.super_key(),
+            shift: self.modifiers.shift_key(),
+            alt: self.modifiers.alt_key(),
+        };
 
-        // 0. Unsaved Changes confirmation modal active
         if self.state.confirm_close.is_some() {
-            let mut choice = None;
-            match logical_key {
-                Key::Named(NamedKey::Escape) => choice = Some(ConfirmChoice::Cancel),
-                Key::Named(NamedKey::ArrowLeft) => {
-                    if let Some(ref mut dlg) = self.state.confirm_close {
-                        dlg.selected_btn = if dlg.selected_btn == 0 {
+            self.handle_confirm_key(logical_key, mods, event_loop);
+        } else if self.state.palette.visible {
+            self.handle_palette_key(logical_key, text, mods, event_loop);
+        } else if self.handle_escape_key(logical_key, mods)
+            || self.handle_keymap_key(logical_key, mods, event_loop)
+        {
+            // Handled
+        } else if self.is_find_focused() {
+            self.handle_find_key(logical_key, text, mods, event_loop);
+        } else {
+            self.handle_editor_key(logical_key, text, mods, event_loop);
+        }
+    }
+
+    /// Unsaved-changes prompt: arrows/Tab move between buttons, Enter/Space or S/Y/D/N choose.
+    fn handle_confirm_key(
+        &mut self,
+        logical_key: &Key,
+        mods: KeyMods,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let KeyMods { ctrl, shift, alt } = mods;
+        let mut choice = None;
+        match logical_key {
+            Key::Named(NamedKey::Escape) => choice = Some(ConfirmChoice::Cancel),
+            Key::Named(NamedKey::ArrowLeft) => {
+                if let Some(ref mut dlg) = self.state.confirm_close {
+                    dlg.selected_btn = if dlg.selected_btn == 0 {
+                        2
+                    } else {
+                        dlg.selected_btn - 1
+                    };
+                }
+            }
+            Key::Named(NamedKey::ArrowRight) | Key::Named(NamedKey::Tab) => {
+                if let Some(ref mut dlg) = self.state.confirm_close {
+                    dlg.selected_btn = if shift && matches!(logical_key, Key::Named(NamedKey::Tab))
+                    {
+                        if dlg.selected_btn == 0 {
                             2
                         } else {
                             dlg.selected_btn - 1
-                        };
-                    }
+                        }
+                    } else {
+                        (dlg.selected_btn + 1) % 3
+                    };
                 }
-                Key::Named(NamedKey::ArrowRight) | Key::Named(NamedKey::Tab) => {
-                    if let Some(ref mut dlg) = self.state.confirm_close {
-                        dlg.selected_btn =
-                            if shift && matches!(logical_key, Key::Named(NamedKey::Tab)) {
-                                if dlg.selected_btn == 0 {
-                                    2
-                                } else {
-                                    dlg.selected_btn - 1
-                                }
-                            } else {
-                                (dlg.selected_btn + 1) % 3
-                            };
-                    }
-                }
-                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
-                    if let Some(ref dlg) = self.state.confirm_close {
-                        choice = Some(match dlg.selected_btn {
-                            0 => ConfirmChoice::Save,
-                            1 => ConfirmChoice::DontSave,
-                            _ => ConfirmChoice::Cancel,
-                        });
-                    }
-                }
-                Key::Character(c) if !ctrl && !alt => {
-                    if c.eq_ignore_ascii_case("s") || c.eq_ignore_ascii_case("y") {
-                        choice = Some(ConfirmChoice::Save);
-                    } else if c.eq_ignore_ascii_case("d") || c.eq_ignore_ascii_case("n") {
-                        choice = Some(ConfirmChoice::DontSave);
-                    }
-                }
-                _ => {}
             }
-            if let Some(ch) = choice {
-                let req = self.state.resolve_confirm_close(ch);
-                self.handle_ui_request(req, event_loop);
-                self.update_title();
-                self.check_auto_exit_after_wait(event_loop);
+            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                if let Some(ref dlg) = self.state.confirm_close {
+                    choice = Some(match dlg.selected_btn {
+                        0 => ConfirmChoice::Save,
+                        1 => ConfirmChoice::DontSave,
+                        _ => ConfirmChoice::Cancel,
+                    });
+                }
             }
-            self.request_redraw();
-            return;
+            Key::Character(c) if !ctrl && !alt => {
+                if c.eq_ignore_ascii_case("s") || c.eq_ignore_ascii_case("y") {
+                    choice = Some(ConfirmChoice::Save);
+                } else if c.eq_ignore_ascii_case("d") || c.eq_ignore_ascii_case("n") {
+                    choice = Some(ConfirmChoice::DontSave);
+                }
+            }
+            _ => {}
         }
-
-        // 1. Command Palette active
-        if self.state.palette.visible {
-            match logical_key {
-                Key::Named(NamedKey::Escape) => {
-                    self.state.palette.visible = false;
-                }
-                Key::Named(NamedKey::Enter) => {
-                    let req = self.state.confirm_palette();
-                    self.handle_ui_request(req, event_loop);
-                    self.layout.ensure_cursor_visible(&mut self.state);
-                }
-                Key::Named(NamedKey::ArrowUp) => {
-                    if self.state.palette.selected > 0 {
-                        self.state.palette.selected -= 1;
-                        if self.state.palette.selected < self.state.palette.scroll {
-                            self.state.palette.scroll = self.state.palette.selected;
-                        }
-                    }
-                }
-                Key::Named(NamedKey::ArrowDown) => {
-                    if self.state.palette.selected + 1 < self.state.palette.items.len() {
-                        self.state.palette.selected += 1;
-                        if self.state.palette.selected >= self.state.palette.scroll + 12 {
-                            self.state.palette.scroll = self.state.palette.selected - 11;
-                        }
-                    }
-                }
-                Key::Named(NamedKey::Backspace) => {
-                    self.state.palette.input.backspace();
-                    self.state.rebuild_palette_items();
-                }
-                Key::Named(NamedKey::Delete) => {
-                    self.state.palette.input.delete();
-                    self.state.rebuild_palette_items();
-                }
-                Key::Named(NamedKey::ArrowLeft) => self.state.palette.input.move_left(shift),
-                Key::Named(NamedKey::ArrowRight) => self.state.palette.input.move_right(shift),
-                Key::Named(NamedKey::Home) => self.state.palette.input.move_home(shift),
-                Key::Named(NamedKey::End) => self.state.palette.input.move_end(shift),
-                Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => {
-                    self.state.palette.input.select_all();
-                }
-                Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
-                    self.handle_ui_request(UiRequest::PasteFromClipboard, event_loop);
-                }
-                _ => {
-                    if !ctrl && !alt {
-                        if let Some(t) = text {
-                            if !t.chars().any(|c| c.is_control()) {
-                                self.state.palette.input.insert(t);
-                                self.state.rebuild_palette_items();
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some(ch) = choice {
+            let req = self.state.resolve_confirm_close(ch);
+            self.handle_ui_request(req, event_loop);
             self.update_title();
-            self.request_redraw();
-            return;
+            self.check_auto_exit_after_wait(event_loop);
         }
+        self.request_redraw();
+    }
 
-        // Handle Escape on active Find bar or Multi-Cursor before global Keymap (where Esc = Quit)
-        if !ctrl && !alt && !shift && matches!(logical_key, Key::Named(NamedKey::Escape)) {
+    /// Command palette input and list navigation.
+    fn handle_palette_key(
+        &mut self,
+        logical_key: &Key,
+        text: Option<&str>,
+        mods: KeyMods,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let KeyMods { ctrl, shift, alt } = mods;
+        match logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.state.palette.visible = false;
+            }
+            Key::Named(NamedKey::Enter) => {
+                let req = self.state.confirm_palette();
+                self.handle_ui_request(req, event_loop);
+                self.layout.ensure_cursor_visible(&mut self.state);
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                if self.state.palette.selected > 0 {
+                    self.state.palette.selected -= 1;
+                    if self.state.palette.selected < self.state.palette.scroll {
+                        self.state.palette.scroll = self.state.palette.selected;
+                    }
+                }
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                if self.state.palette.selected + 1 < self.state.palette.items.len() {
+                    self.state.palette.selected += 1;
+                    if self.state.palette.selected >= self.state.palette.scroll + 12 {
+                        self.state.palette.scroll = self.state.palette.selected - 11;
+                    }
+                }
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.state.palette.input.backspace();
+                self.state.rebuild_palette_items();
+            }
+            Key::Named(NamedKey::Delete) => {
+                self.state.palette.input.delete();
+                self.state.rebuild_palette_items();
+            }
+            Key::Named(NamedKey::ArrowLeft) => self.state.palette.input.move_left(shift),
+            Key::Named(NamedKey::ArrowRight) => self.state.palette.input.move_right(shift),
+            Key::Named(NamedKey::Home) => self.state.palette.input.move_home(shift),
+            Key::Named(NamedKey::End) => self.state.palette.input.move_end(shift),
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => {
+                self.state.palette.input.select_all();
+            }
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
+                self.handle_ui_request(UiRequest::PasteFromClipboard, event_loop);
+            }
+            _ => {
+                if !ctrl && !alt {
+                    if let Some(t) = text {
+                        if !t.chars().any(|c| c.is_control()) {
+                            self.state.palette.input.insert(t);
+                            self.state.rebuild_palette_items();
+                        }
+                    }
+                }
+            }
+        }
+        self.update_title();
+        self.request_redraw();
+    }
+
+    /// Escape closes the Find bar or collapses multiple cursors before the keymap sees it
+    /// (where Escape may be bound to something else). Returns `true` if handled.
+    fn handle_escape_key(&mut self, logical_key: &Key, mods: KeyMods) -> bool {
+        if !mods.ctrl
+            && !mods.alt
+            && !mods.shift
+            && matches!(logical_key, Key::Named(NamedKey::Escape))
+        {
             if self.state.find.visible {
                 self.state.find.visible = false;
                 self.find_has_focus = false;
                 self.request_redraw();
-                return;
+                return true;
             }
             if self.state.active_doc().selections.is_multi() {
                 self.state.active_doc_mut().selections.collapse_to_primary();
                 self.request_redraw();
-                return;
+                return true;
             }
         }
+        false
+    }
 
-        // 2. Check global Keymap (including two-key chords)
+    /// Keymap bindings, including two-key chords. Returns `true` if the key ran a command.
+    fn handle_keymap_key(
+        &mut self,
+        logical_key: &Key,
+        mods: KeyMods,
+        event_loop: &ActiveEventLoop,
+    ) -> bool {
+        let KeyMods { ctrl, shift, alt } = mods;
         if let Some(ks) = key_to_stroke(logical_key, ctrl, alt, shift) {
             if let Some(first) = self.state.pending_chord.take() {
                 if let Some(cmd) = self.state.keymap.lookup_chord(&first, &ks) {
@@ -507,14 +569,14 @@ impl EditorApp {
                     self.layout.ensure_cursor_visible(&mut self.state);
                     self.update_title();
                     self.request_redraw();
-                    return;
+                    return true;
                 }
             }
             if self.state.keymap.is_chord_prefix(&ks) {
                 self.state.pending_chord = Some(ks);
                 self.state.set_status("Chord prefix active...");
                 self.request_redraw();
-                return;
+                return true;
             }
             if let Some(cmd) = self.state.keymap.lookup_single(&ks) {
                 // Allow Ctrl+A / Ctrl+C / Ctrl+V / Ctrl+X inside Find panel inputs
@@ -541,114 +603,130 @@ impl EditorApp {
                     self.update_title();
                     self.check_auto_exit_after_wait(event_loop);
                     self.request_redraw();
-                    return;
+                    return true;
                 }
             }
         }
+        false
+    }
 
-        // 3. Find / Replace Panel input handling
-        if self.is_find_focused() {
-            match logical_key {
-                Key::Named(NamedKey::Escape) => {
-                    self.state.find.visible = false;
-                    self.find_has_focus = false;
+    /// Find / Replace inputs: editing, history, and Enter variants (next, replace, find all).
+    fn handle_find_key(
+        &mut self,
+        logical_key: &Key,
+        text: Option<&str>,
+        mods: KeyMods,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let KeyMods { ctrl, shift, alt } = mods;
+        match logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.state.find.visible = false;
+                self.find_has_focus = false;
+            }
+            Key::Named(NamedKey::Tab) => {
+                if self.state.find.show_replace {
+                    self.state.find.focus = match self.state.find.focus {
+                        FindFocus::FindInput => FindFocus::ReplaceInput,
+                        FindFocus::ReplaceInput => FindFocus::FindInput,
+                    };
                 }
-                Key::Named(NamedKey::Tab) => {
-                    if self.state.find.show_replace {
-                        self.state.find.focus = match self.state.find.focus {
-                            FindFocus::FindInput => FindFocus::ReplaceInput,
-                            FindFocus::ReplaceInput => FindFocus::FindInput,
-                        };
-                    }
-                }
-                Key::Named(NamedKey::Enter) => {
-                    if shift && !ctrl && !alt {
-                        // Shift+Enter inserts a literal newline in multi-line Find/Replace,
-                        // OR if Find input is focused and empty/non-newline mode?
-                        // Sublime uses Ctrl+Enter for newline and Shift+Enter for Find Prev,
-                        // AND user asked for Shift+Enter newline; let's support Shift+Enter for newline
-                        // and Shift+F3 / Prev button for Find Prev!
-                        self.state.find.active_input_mut().insert("\n");
-                        self.state.find.invalidate();
-                        self.state.refresh_find_matches();
-                    } else if alt && !ctrl {
-                        // Alt+Enter = Find All (multi-cursor!)
-                        self.state.find_all_to_cursors();
-                        self.layout.ensure_cursor_visible(&mut self.state);
-                    } else if self.state.find.focus == FindFocus::ReplaceInput {
-                        self.state.replace_one();
-                        self.layout.ensure_cursor_visible(&mut self.state);
-                    } else {
-                        self.state.find_next();
-                        self.layout.ensure_cursor_visible(&mut self.state);
-                    }
-                }
-                Key::Named(NamedKey::ArrowUp) => {
-                    self.state.find.history_up();
+            }
+            Key::Named(NamedKey::Enter) => {
+                if shift && !ctrl && !alt {
+                    // Shift+Enter inserts a literal newline in multi-line Find/Replace,
+                    // OR if Find input is focused and empty/non-newline mode?
+                    // Sublime uses Ctrl+Enter for newline and Shift+Enter for Find Prev,
+                    // AND user asked for Shift+Enter newline; let's support Shift+Enter for newline
+                    // and Shift+F3 / Prev button for Find Prev!
+                    self.state.find.active_input_mut().insert("\n");
                     self.state.find.invalidate();
                     self.state.refresh_find_matches();
+                } else if alt && !ctrl {
+                    // Alt+Enter = Find All (multi-cursor!)
+                    self.state.find_all_to_cursors();
+                    self.layout.ensure_cursor_visible(&mut self.state);
+                } else if self.state.find.focus == FindFocus::ReplaceInput {
+                    self.state.replace_one();
+                    self.layout.ensure_cursor_visible(&mut self.state);
+                } else {
+                    self.state.find_next();
+                    self.layout.ensure_cursor_visible(&mut self.state);
                 }
-                Key::Named(NamedKey::ArrowDown) => {
-                    self.state.find.history_down();
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                self.state.find.history_up();
+                self.state.find.invalidate();
+                self.state.refresh_find_matches();
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                self.state.find.history_down();
+                self.state.find.invalidate();
+                self.state.refresh_find_matches();
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.state.find.active_input_mut().backspace();
+                self.state.find.invalidate();
+                self.state.refresh_find_matches();
+            }
+            Key::Named(NamedKey::Delete) => {
+                self.state.find.active_input_mut().delete();
+                self.state.find.invalidate();
+                self.state.refresh_find_matches();
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                self.state.find.active_input_mut().move_left(shift);
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                self.state.find.active_input_mut().move_right(shift);
+            }
+            Key::Named(NamedKey::Home) => self.state.find.active_input_mut().move_home(shift),
+            Key::Named(NamedKey::End) => self.state.find.active_input_mut().move_end(shift),
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => {
+                self.state.find.active_input_mut().select_all();
+            }
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("c") => {
+                let s = self.state.find.active_input_mut().selected_text();
+                if !s.is_empty() {
+                    self.handle_ui_request(UiRequest::CopyToClipboard(s), event_loop);
+                }
+            }
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("x") => {
+                let s = self.state.find.active_input_mut().selected_text();
+                if !s.is_empty() {
+                    self.state.find.active_input_mut().insert("");
                     self.state.find.invalidate();
                     self.state.refresh_find_matches();
+                    self.handle_ui_request(UiRequest::CopyToClipboard(s), event_loop);
                 }
-                Key::Named(NamedKey::Backspace) => {
-                    self.state.find.active_input_mut().backspace();
-                    self.state.find.invalidate();
-                    self.state.refresh_find_matches();
-                }
-                Key::Named(NamedKey::Delete) => {
-                    self.state.find.active_input_mut().delete();
-                    self.state.find.invalidate();
-                    self.state.refresh_find_matches();
-                }
-                Key::Named(NamedKey::ArrowLeft) => {
-                    self.state.find.active_input_mut().move_left(shift);
-                }
-                Key::Named(NamedKey::ArrowRight) => {
-                    self.state.find.active_input_mut().move_right(shift);
-                }
-                Key::Named(NamedKey::Home) => self.state.find.active_input_mut().move_home(shift),
-                Key::Named(NamedKey::End) => self.state.find.active_input_mut().move_end(shift),
-                Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => {
-                    self.state.find.active_input_mut().select_all();
-                }
-                Key::Character(c) if ctrl && c.eq_ignore_ascii_case("c") => {
-                    let s = self.state.find.active_input_mut().selected_text();
-                    if !s.is_empty() {
-                        self.handle_ui_request(UiRequest::CopyToClipboard(s), event_loop);
-                    }
-                }
-                Key::Character(c) if ctrl && c.eq_ignore_ascii_case("x") => {
-                    let s = self.state.find.active_input_mut().selected_text();
-                    if !s.is_empty() {
-                        self.state.find.active_input_mut().insert("");
-                        self.state.find.invalidate();
-                        self.state.refresh_find_matches();
-                        self.handle_ui_request(UiRequest::CopyToClipboard(s), event_loop);
-                    }
-                }
-                Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
-                    self.handle_ui_request(UiRequest::PasteFromClipboard, event_loop);
-                }
-                _ => {
-                    if !ctrl && !alt {
-                        if let Some(t) = text {
-                            if !t.chars().any(|c| c.is_control()) {
-                                self.state.find.active_input_mut().insert(t);
-                                self.state.find.invalidate();
-                                self.state.refresh_find_matches();
-                            }
+            }
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
+                self.handle_ui_request(UiRequest::PasteFromClipboard, event_loop);
+            }
+            _ => {
+                if !ctrl && !alt {
+                    if let Some(t) = text {
+                        if !t.chars().any(|c| c.is_control()) {
+                            self.state.find.active_input_mut().insert(t);
+                            self.state.find.invalidate();
+                            self.state.refresh_find_matches();
                         }
                     }
                 }
             }
-            self.request_redraw();
-            return;
         }
+        self.request_redraw();
+    }
 
-        // 4. Main Editor buffer editing & cursor navigation
+    /// Editing and cursor movement in the document.
+    fn handle_editor_key(
+        &mut self,
+        logical_key: &Key,
+        text: Option<&str>,
+        mods: KeyMods,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let KeyMods { ctrl, shift, alt } = mods;
         let page_lines = self.layout.visible_lines_count().saturating_sub(2).max(5);
         match logical_key {
             Key::Named(NamedKey::Escape) => {
@@ -772,88 +850,166 @@ impl EditorApp {
 
     fn handle_mouse_press(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         self.reset_caret_blink();
-        let (mx, my) = self.mouse_pos;
-        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
-        let shift = self.modifiers.shift_key();
-        let alt = self.modifiers.alt_key();
+        let click = Click {
+            button,
+            x: self.mouse_pos.0,
+            y: self.mouse_pos.1,
+            mods: KeyMods {
+                ctrl: self.modifiers.control_key() || self.modifiers.super_key(),
+                shift: self.modifiers.shift_key(),
+                alt: self.modifiers.alt_key(),
+            },
+        };
+        // Overlays first, then regions from top to bottom; the first that consumes the click wins
+        let _ = self.click_confirm_dialog(click, event_loop)
+            || self.click_tab_context_menu(click, event_loop)
+            || self.click_open_menu(click, event_loop)
+            || self.click_menu_bar(click)
+            || self.click_palette(click, event_loop)
+            || self.click_tab_bar(click, event_loop)
+            || self.click_status_bar(click)
+            || self.click_find_panel(click)
+            || self.click_scrollbar(click)
+            || self.click_editor(click);
+    }
 
-        // 0a. Unsaved Changes confirmation modal click
-        if self.state.confirm_close.is_some() {
-            if button == MouseButton::Left {
-                let choices = [
-                    ConfirmChoice::Save,
-                    ConfirmChoice::DontSave,
-                    ConfirmChoice::Cancel,
-                ];
-                for (i, &rect) in self.layout.confirm_buttons.iter().enumerate() {
-                    if rect.contains(mx, my) {
-                        let req = self.state.resolve_confirm_close(choices[i]);
+    /// Unsaved-changes prompt: its buttons; any other click is swallowed.
+    /// Returns `true` when the click was consumed.
+    fn click_confirm_dialog(&mut self, click: Click, event_loop: &ActiveEventLoop) -> bool {
+        let Click {
+            button,
+            x: mx,
+            y: my,
+            ..
+        } = click;
+        if self.state.confirm_close.is_none() {
+            return false;
+        }
+        if button == MouseButton::Left {
+            let choices = [
+                ConfirmChoice::Save,
+                ConfirmChoice::DontSave,
+                ConfirmChoice::Cancel,
+            ];
+            for (i, &rect) in self.layout.confirm_buttons.iter().enumerate() {
+                if rect.contains(mx, my) {
+                    let req = self.state.resolve_confirm_close(choices[i]);
+                    self.handle_ui_request(req, event_loop);
+                    self.update_title();
+                    self.check_auto_exit_after_wait(event_loop);
+                    self.request_redraw();
+                    return true;
+                }
+            }
+            if !self.layout.confirm_box.contains(mx, my) {
+                let req = self.state.resolve_confirm_close(ConfirmChoice::Cancel);
+                self.handle_ui_request(req, event_loop);
+                self.request_redraw();
+            }
+        }
+        true
+    }
+
+    /// Right-click tab menu: run an entry, or close the menu.
+    /// Returns `true` when the click was consumed.
+    fn click_tab_context_menu(&mut self, click: Click, event_loop: &ActiveEventLoop) -> bool {
+        let Click {
+            button,
+            x: mx,
+            y: my,
+            ..
+        } = click;
+        if self.menu_state.tab_context.is_none() {
+            return false;
+        }
+        if button == MouseButton::Left && self.layout.tab_ctx_dropdown.contains(mx, my) {
+            for &(i, rect) in &self.layout.tab_ctx_item_rects {
+                if rect.contains(mx, my) {
+                    if let Some(MenuEntry::Action { action, .. }) =
+                        self.layout.tab_ctx_entries.get(i).cloned()
+                    {
+                        self.menu_state.close();
+                        let req = execute_menu_action(&mut self.state, action);
                         self.handle_ui_request(req, event_loop);
                         self.update_title();
                         self.check_auto_exit_after_wait(event_loop);
                         self.request_redraw();
-                        return;
                     }
-                }
-                if !self.layout.confirm_box.contains(mx, my) {
-                    let req = self.state.resolve_confirm_close(ConfirmChoice::Cancel);
-                    self.handle_ui_request(req, event_loop);
-                    self.request_redraw();
+                    return true;
                 }
             }
-            return;
+            return true;
         }
+        self.menu_state.close();
+        if button != MouseButton::Right {
+            self.request_redraw();
+            return true;
+        }
+        false
+    }
 
-        // 0b. Right-click Tab Context Menu popup
-        if self.menu_state.tab_context.is_some() {
-            if button == MouseButton::Left && self.layout.tab_ctx_dropdown.contains(mx, my) {
-                for &(i, rect) in &self.layout.tab_ctx_item_rects {
+    /// An open menu bar dropdown or submenu: run an entry, or close the menu.
+    /// Returns `true` when the click was consumed.
+    fn click_open_menu(&mut self, click: Click, event_loop: &ActiveEventLoop) -> bool {
+        let Click { x: mx, y: my, .. } = click;
+        if !self.menu_state.is_open() {
+            return false;
+        }
+        // Check cascading submenu items first
+        if let (Some(top_idx), Some(sub_idx)) =
+            (self.menu_state.open_top, self.menu_state.open_submenu)
+        {
+            if self.layout.submenu_dropdown.contains(mx, my) {
+                for &(si, rect) in &self.layout.submenu_item_rects {
                     if rect.contains(mx, my) {
-                        if let Some(MenuEntry::Action { action, .. }) =
-                            self.layout.tab_ctx_entries.get(i).cloned()
-                        {
+                        let chosen = self
+                            .layout
+                            .menus
+                            .get(top_idx)
+                            .and_then(|t| t.items.get(sub_idx))
+                            .and_then(|e| match e {
+                                MenuEntry::Submenu { items, .. } => items.get(si),
+                                _ => None,
+                            })
+                            .and_then(|e| match e {
+                                MenuEntry::Action { action, .. } => Some(action.clone()),
+                                _ => None,
+                            });
+                        if let Some(action) = chosen {
                             self.menu_state.close();
+                            let focus_find = matches!(
+                                action,
+                                MenuAction::Command(Command::OpenFind | Command::OpenReplace)
+                            );
                             let req = execute_menu_action(&mut self.state, action);
+                            if focus_find {
+                                self.find_has_focus = true;
+                            }
                             self.handle_ui_request(req, event_loop);
+                            self.layout.ensure_cursor_visible(&mut self.state);
                             self.update_title();
-                            self.check_auto_exit_after_wait(event_loop);
                             self.request_redraw();
                         }
-                        return;
+                        return true;
                     }
                 }
-                return;
-            }
-            self.menu_state.close();
-            if button != MouseButton::Right {
-                self.request_redraw();
-                return;
+                return true;
             }
         }
 
-        // 0. Menu Bar & Open Dropdowns / Submenus
-        if self.menu_state.is_open() {
-            // Check cascading submenu items first
-            if let (Some(top_idx), Some(sub_idx)) =
-                (self.menu_state.open_top, self.menu_state.open_submenu)
-            {
-                if self.layout.submenu_dropdown.contains(mx, my) {
-                    for &(si, rect) in &self.layout.submenu_item_rects {
-                        if rect.contains(mx, my) {
-                            let chosen = self
-                                .layout
-                                .menus
-                                .get(top_idx)
-                                .and_then(|t| t.items.get(sub_idx))
-                                .and_then(|e| match e {
-                                    MenuEntry::Submenu { items, .. } => items.get(si),
-                                    _ => None,
-                                })
-                                .and_then(|e| match e {
-                                    MenuEntry::Action { action, .. } => Some(action.clone()),
-                                    _ => None,
-                                });
-                            if let Some(action) = chosen {
+        // Check main dropdown items
+        if let Some(top_idx) = self.menu_state.open_top {
+            if self.layout.menu_dropdown.contains(mx, my) {
+                for &(i, rect) in &self.layout.menu_item_rects {
+                    if rect.contains(mx, my) {
+                        let entry = self
+                            .layout
+                            .menus
+                            .get(top_idx)
+                            .and_then(|t| t.items.get(i))
+                            .cloned();
+                        match entry {
+                            Some(MenuEntry::Action { action, .. }) => {
                                 self.menu_state.close();
                                 let focus_find = matches!(
                                     action,
@@ -866,365 +1022,393 @@ impl EditorApp {
                                 self.handle_ui_request(req, event_loop);
                                 self.layout.ensure_cursor_visible(&mut self.state);
                                 self.update_title();
+                                self.check_auto_exit_after_wait(event_loop);
                                 self.request_redraw();
                             }
-                            return;
-                        }
-                    }
-                    return;
-                }
-            }
-
-            // Check main dropdown items
-            if let Some(top_idx) = self.menu_state.open_top {
-                if self.layout.menu_dropdown.contains(mx, my) {
-                    for &(i, rect) in &self.layout.menu_item_rects {
-                        if rect.contains(mx, my) {
-                            let entry = self
-                                .layout
-                                .menus
-                                .get(top_idx)
-                                .and_then(|t| t.items.get(i))
-                                .cloned();
-                            match entry {
-                                Some(MenuEntry::Action { action, .. }) => {
-                                    self.menu_state.close();
-                                    let focus_find = matches!(
-                                        action,
-                                        MenuAction::Command(
-                                            Command::OpenFind | Command::OpenReplace
-                                        )
-                                    );
-                                    let req = execute_menu_action(&mut self.state, action);
-                                    if focus_find {
-                                        self.find_has_focus = true;
-                                    }
-                                    self.handle_ui_request(req, event_loop);
-                                    self.layout.ensure_cursor_visible(&mut self.state);
-                                    self.update_title();
-                                    self.check_auto_exit_after_wait(event_loop);
-                                    self.request_redraw();
-                                }
-                                Some(MenuEntry::Submenu { .. }) => {
-                                    self.menu_state.open_submenu = Some(i);
-                                    self.request_redraw();
-                                }
-                                _ => {}
+                            Some(MenuEntry::Submenu { .. }) => {
+                                self.menu_state.open_submenu = Some(i);
+                                self.request_redraw();
                             }
-                            return;
+                            _ => {}
                         }
-                    }
-                    return;
-                }
-            }
-
-            // Clicking top menu bar while open: toggle or switch
-            if self.layout.menu_bar.contains(mx, my) {
-                for &(idx, rect) in &self.layout.menu_top_rects {
-                    if rect.contains(mx, my) {
-                        if self.menu_state.open_top == Some(idx) {
-                            self.menu_state.close();
-                        } else {
-                            self.menu_state.open_top = Some(idx);
-                            self.menu_state.open_submenu = None;
-                        }
-                        self.request_redraw();
-                        return;
+                        return true;
                     }
                 }
-                self.menu_state.close();
-                self.request_redraw();
-                return;
+                return true;
             }
-
-            // Clicked outside open menu -> close and consume click
-            self.menu_state.close();
-            self.request_redraw();
-            return;
         }
 
-        // Top menu bar click when closed
+        // Clicking top menu bar while open: toggle or switch
         if self.layout.menu_bar.contains(mx, my) {
-            if button == MouseButton::Left {
-                for &(idx, rect) in &self.layout.menu_top_rects {
-                    if rect.contains(mx, my) {
-                        self.state.palette.visible = false;
+            for &(idx, rect) in &self.layout.menu_top_rects {
+                if rect.contains(mx, my) {
+                    if self.menu_state.open_top == Some(idx) {
+                        self.menu_state.close();
+                    } else {
                         self.menu_state.open_top = Some(idx);
                         self.menu_state.open_submenu = None;
-                        self.request_redraw();
-                        return;
                     }
-                }
-            }
-            return;
-        }
-
-        // 1. Command Palette click
-        if self.state.palette.visible {
-            if !self.layout.palette_box.contains(mx, my) {
-                self.state.palette.visible = false;
-                self.request_redraw();
-                return;
-            }
-            for &(idx, rect) in &self.layout.palette_items {
-                if rect.contains(mx, my) {
-                    self.state.palette.selected = idx;
-                    let req = self.state.confirm_palette();
-                    self.handle_ui_request(req, event_loop);
-                    self.layout.ensure_cursor_visible(&mut self.state);
-                    self.update_title();
                     self.request_redraw();
-                    return;
+                    return true;
                 }
             }
-            return;
+            self.menu_state.close();
+            self.request_redraw();
+            return true;
         }
 
-        // 2. Tab bar clicks
-        if self.layout.tab_bar.contains(mx, my) {
-            if button == MouseButton::Left && self.layout.new_tab_btn.contains(mx, my) {
-                self.state.new_tab();
+        // Clicked outside open menu -> close and consume click
+        self.menu_state.close();
+        self.request_redraw();
+        true
+    }
+
+    /// The menu bar while no menu is open: open the clicked menu.
+    /// Returns `true` when the click was consumed.
+    fn click_menu_bar(&mut self, click: Click) -> bool {
+        let Click {
+            button,
+            x: mx,
+            y: my,
+            ..
+        } = click;
+        if !self.layout.menu_bar.contains(mx, my) {
+            return false;
+        }
+        if button == MouseButton::Left {
+            for &(idx, rect) in &self.layout.menu_top_rects {
+                if rect.contains(mx, my) {
+                    self.state.palette.visible = false;
+                    self.menu_state.open_top = Some(idx);
+                    self.menu_state.open_submenu = None;
+                    self.request_redraw();
+                    return true;
+                }
+            }
+        }
+        true
+    }
+
+    /// Command palette: pick an item, or dismiss it.
+    /// Returns `true` when the click was consumed.
+    fn click_palette(&mut self, click: Click, event_loop: &ActiveEventLoop) -> bool {
+        let Click { x: mx, y: my, .. } = click;
+        if !self.state.palette.visible {
+            return false;
+        }
+        if !self.layout.palette_box.contains(mx, my) {
+            self.state.palette.visible = false;
+            self.request_redraw();
+            return true;
+        }
+        for &(idx, rect) in &self.layout.palette_items {
+            if rect.contains(mx, my) {
+                self.state.palette.selected = idx;
+                let req = self.state.confirm_palette();
+                self.handle_ui_request(req, event_loop);
+                self.layout.ensure_cursor_visible(&mut self.state);
                 self.update_title();
                 self.request_redraw();
-                return;
+                return true;
             }
-            for &(idx, tab_r, close_r) in &self.layout.tab_rects {
-                if tab_r.contains(mx, my) {
-                    if button == MouseButton::Right {
-                        self.state.palette.visible = false;
-                        self.menu_state.open_top = None;
-                        self.menu_state.open_submenu = None;
-                        self.menu_state.tab_context = Some((idx, mx as i32, tab_r.bottom()));
-                    } else if button == MouseButton::Middle
-                        || (button == MouseButton::Left
-                            && close_r.contains(mx, my)
-                            && !self.state.documents[idx].pinned)
-                    {
-                        self.state.close_tab(idx);
-                        self.check_auto_exit_after_wait(event_loop);
-                    } else if button == MouseButton::Left {
-                        self.state.select_tab(idx);
-                        self.drag = DragMode::TabReorder { from_idx: idx };
-                    }
-                    self.update_title();
-                    self.request_redraw();
-                    return;
-                }
-            }
-            // Double-click empty tab bar area opens a new tab
-            if button == MouseButton::Left {
-                let now = Instant::now();
-                if now.duration_since(self.last_click_time) < Duration::from_millis(400) {
-                    self.state.new_tab();
-                    self.update_title();
-                }
-                self.last_click_time = now;
-                self.request_redraw();
-            }
-            return;
         }
+        true
+    }
 
-        // 3. Status bar pill clicks
-        if self.layout.status_bar.contains(mx, my) {
-            for &(id, rect) in &self.layout.status_pills {
-                if rect.contains(mx, my) {
-                    match id {
-                        StatusPillId::Encoding => {
-                            if button == MouseButton::Right {
-                                self.state.open_palette(PaletteMode::SaveEncoding);
-                            } else {
-                                self.state.open_palette(PaletteMode::ReopenEncoding);
-                            }
-                        }
-                        StatusPillId::LineEnding => {
-                            self.state.open_palette(PaletteMode::LineEnding);
-                        }
-                        StatusPillId::Syntax => {
-                            self.state.open_palette(PaletteMode::Syntax);
-                        }
-                        StatusPillId::InputMode => {
-                            self.state.execute_command(Command::ToggleOverwrite);
-                        }
-                        StatusPillId::Indent => {
-                            let doc = self.state.active_doc_mut();
-                            doc.insert_spaces = !doc.insert_spaces;
-                            let msg = if doc.insert_spaces {
-                                format!("Indent using Spaces ({})", doc.tab_size)
-                            } else {
-                                format!("Indent using Tabs ({})", doc.tab_size)
-                            };
-                            self.state.set_status(msg);
-                        }
-                    }
-                    self.request_redraw();
-                    return;
-                }
-            }
-            return;
+    /// Tab bar: select, close, pin and drag tabs; right-click menu.
+    /// Returns `true` when the click was consumed.
+    fn click_tab_bar(&mut self, click: Click, event_loop: &ActiveEventLoop) -> bool {
+        let Click {
+            button,
+            x: mx,
+            y: my,
+            ..
+        } = click;
+        if !self.layout.tab_bar.contains(mx, my) {
+            return false;
         }
-
-        // 4. Find/Replace panel clicks
-        if self.state.find.visible && self.layout.find_panel.contains(mx, my) {
-            if button != MouseButton::Left {
-                return;
-            }
-            if self.layout.find_input.contains(mx, my) {
-                self.state.find.focus = FindFocus::FindInput;
-                self.find_has_focus = true;
-                self.request_redraw();
-                return;
-            }
-            if self.state.find.show_replace && self.layout.replace_input.contains(mx, my) {
-                self.state.find.focus = FindFocus::ReplaceInput;
-                self.find_has_focus = true;
-                self.request_redraw();
-                return;
-            }
-            for &(id, rect) in &self.layout.find_buttons {
-                if rect.contains(mx, my) {
-                    match id {
-                        FindButtonId::ToggleRegex => {
-                            self.state.find.options.regex = !self.state.find.options.regex;
-                            self.state.find.invalidate();
-                            self.state.refresh_find_matches();
-                        }
-                        FindButtonId::ToggleCase => {
-                            self.state.find.options.case_sensitive =
-                                !self.state.find.options.case_sensitive;
-                            self.state.find.invalidate();
-                            self.state.refresh_find_matches();
-                        }
-                        FindButtonId::ToggleWholeWord => {
-                            self.state.find.options.whole_word =
-                                !self.state.find.options.whole_word;
-                            self.state.find.invalidate();
-                            self.state.refresh_find_matches();
-                        }
-                        FindButtonId::ToggleWrap => {
-                            self.state.find.options.wrap_around =
-                                !self.state.find.options.wrap_around;
-                        }
-                        FindButtonId::ToggleInSelection => {
-                            self.state.toggle_in_selection();
-                        }
-                        FindButtonId::TogglePreserveCase => {
-                            self.state.find.options.preserve_case =
-                                !self.state.find.options.preserve_case;
-                        }
-                        FindButtonId::FindPrev => {
-                            self.state.find_prev();
-                            self.layout.ensure_cursor_visible(&mut self.state);
-                        }
-                        FindButtonId::FindNext => {
-                            self.state.find_next();
-                            self.layout.ensure_cursor_visible(&mut self.state);
-                        }
-                        FindButtonId::FindAll => {
-                            self.state.find_all_to_cursors();
-                            self.layout.ensure_cursor_visible(&mut self.state);
-                        }
-                        FindButtonId::ReplaceOne => {
-                            self.state.replace_one();
-                            self.layout.ensure_cursor_visible(&mut self.state);
-                        }
-                        FindButtonId::ReplaceAll => {
-                            self.state.replace_all();
-                            self.layout.ensure_cursor_visible(&mut self.state);
-                        }
-                        FindButtonId::Close => {
-                            self.state.find.visible = false;
-                            self.find_has_focus = false;
-                        }
-                    }
-                    self.request_redraw();
-                    return;
-                }
-            }
-            return;
-        }
-
-        // 5. Vertical scrollbar click/drag
-        if button == MouseButton::Left && self.layout.vscroll_track.contains(mx, my) {
-            if self.layout.vscroll_thumb.contains(mx, my) {
-                self.drag = DragMode::Scrollbar {
-                    grab_offset_y: my - self.layout.vscroll_thumb.y as f32,
-                };
-            } else {
-                let ratio = ((my - self.layout.vscroll_track.y as f32)
-                    / self.layout.vscroll_track.h.max(1) as f32)
-                    .clamp(0.0, 1.0);
-                let max_s = self.layout.max_scroll_y(&self.state);
-                self.state.active_doc_mut().scroll_y = ratio * max_s;
-                self.drag = DragMode::Scrollbar {
-                    grab_offset_y: self.layout.vscroll_thumb.h as f32 * 0.5,
-                };
-            }
+        if button == MouseButton::Left && self.layout.new_tab_btn.contains(mx, my) {
+            self.state.new_tab();
+            self.update_title();
             self.request_redraw();
-            return;
+            return true;
         }
-
-        // 6. Editor viewport click (keeps Find bar visible non-modally, moves focus to editor)
-        if self.layout.editor.contains(mx, my) || self.layout.gutter.contains(mx, my) {
-            self.find_has_focus = false;
-
-            let (line, col) = self
-                .layout
-                .pixel_to_line_col(self.state.active_doc(), mx, my);
-            let pos = self.state.active_doc().buffer.line_col_to_char(line, col);
-
-            // Column / box selection via Alt+Left-drag or Middle-drag
-            if (button == MouseButton::Left && alt) || button == MouseButton::Middle {
-                self.state.active_doc_mut().selections = SelectionSet::single(pos);
-                self.drag = DragMode::ColumnSelection {
-                    anchor_line: line,
-                    anchor_col: col,
-                };
+        for &(idx, tab_r, close_r) in &self.layout.tab_rects {
+            if tab_r.contains(mx, my) {
+                if button == MouseButton::Right {
+                    self.state.palette.visible = false;
+                    self.menu_state.open_top = None;
+                    self.menu_state.open_submenu = None;
+                    self.menu_state.tab_context = Some((idx, mx as i32, tab_r.bottom()));
+                } else if button == MouseButton::Middle
+                    || (button == MouseButton::Left
+                        && close_r.contains(mx, my)
+                        && !self.state.documents[idx].pinned)
+                {
+                    self.state.close_tab(idx);
+                    self.check_auto_exit_after_wait(event_loop);
+                } else if button == MouseButton::Left {
+                    self.state.select_tab(idx);
+                    self.drag = DragMode::TabReorder { from_idx: idx };
+                }
+                self.update_title();
                 self.request_redraw();
-                return;
+                return true;
             }
-
-            if button != MouseButton::Left {
-                return;
-            }
-
+        }
+        // Double-click empty tab bar area opens a new tab
+        if button == MouseButton::Left {
             let now = Instant::now();
-            let close_in_time =
-                now.duration_since(self.last_click_time) < Duration::from_millis(400);
-            let close_in_space =
-                (mx - self.last_click_pos.0).hypot(my - self.last_click_pos.1) < 6.0;
-            if close_in_time && close_in_space {
-                self.click_count = (self.click_count % 3) + 1;
-            } else {
-                self.click_count = 1;
+            if now.duration_since(self.last_click_time) < Duration::from_millis(400) {
+                self.state.new_tab();
+                self.update_title();
             }
             self.last_click_time = now;
-            self.last_click_pos = (mx, my);
-
-            if ctrl {
-                self.state
-                    .active_doc_mut()
-                    .selections
-                    .toggle_or_add_caret(pos);
-            } else if shift {
-                let doc = self.state.active_doc_mut();
-                let anchor = doc.selections.primary().anchor;
-                doc.selections.set_primary(Selection::range(anchor, pos));
-            } else if self.click_count == 2 {
-                let doc = self.state.active_doc_mut();
-                if let Some((ws, we)) = doc.buffer.word_range_at(pos) {
-                    doc.selections.set_primary(Selection::range(ws, we));
-                }
-            } else if self.click_count == 3 {
-                let doc = self.state.active_doc_mut();
-                let ls = doc.buffer.line_start_char(line);
-                let le = doc.buffer.line_end_char_with_eol(line);
-                doc.selections.set_primary(Selection::range(ls, le));
-            } else {
-                self.state.active_doc_mut().selections = SelectionSet::single(pos);
-                self.drag = DragMode::TextSelection;
-            }
             self.request_redraw();
         }
+        true
+    }
+
+    /// Status bar pills (encoding, line ending, syntax, ...).
+    /// Returns `true` when the click was consumed.
+    fn click_status_bar(&mut self, click: Click) -> bool {
+        let Click {
+            button,
+            x: mx,
+            y: my,
+            ..
+        } = click;
+        if !self.layout.status_bar.contains(mx, my) {
+            return false;
+        }
+        for &(id, rect) in &self.layout.status_pills {
+            if rect.contains(mx, my) {
+                match id {
+                    StatusPillId::Encoding => {
+                        if button == MouseButton::Right {
+                            self.state.open_palette(PaletteMode::SaveEncoding);
+                        } else {
+                            self.state.open_palette(PaletteMode::ReopenEncoding);
+                        }
+                    }
+                    StatusPillId::LineEnding => {
+                        self.state.open_palette(PaletteMode::LineEnding);
+                    }
+                    StatusPillId::Syntax => {
+                        self.state.open_palette(PaletteMode::Syntax);
+                    }
+                    StatusPillId::InputMode => {
+                        self.state.execute_command(Command::ToggleOverwrite);
+                    }
+                    StatusPillId::Indent => {
+                        let doc = self.state.active_doc_mut();
+                        doc.insert_spaces = !doc.insert_spaces;
+                        let msg = if doc.insert_spaces {
+                            format!("Indent using Spaces ({})", doc.tab_size)
+                        } else {
+                            format!("Indent using Tabs ({})", doc.tab_size)
+                        };
+                        self.state.set_status(msg);
+                    }
+                }
+                self.request_redraw();
+                return true;
+            }
+        }
+        true
+    }
+
+    /// Find / Replace panel: inputs, option toggles and buttons.
+    /// Returns `true` when the click was consumed.
+    fn click_find_panel(&mut self, click: Click) -> bool {
+        let Click {
+            button,
+            x: mx,
+            y: my,
+            ..
+        } = click;
+        if !(self.state.find.visible && self.layout.find_panel.contains(mx, my)) {
+            return false;
+        }
+        if button != MouseButton::Left {
+            return true;
+        }
+        if self.layout.find_input.contains(mx, my) {
+            self.state.find.focus = FindFocus::FindInput;
+            self.find_has_focus = true;
+            self.request_redraw();
+            return true;
+        }
+        if self.state.find.show_replace && self.layout.replace_input.contains(mx, my) {
+            self.state.find.focus = FindFocus::ReplaceInput;
+            self.find_has_focus = true;
+            self.request_redraw();
+            return true;
+        }
+        for &(id, rect) in &self.layout.find_buttons {
+            if rect.contains(mx, my) {
+                match id {
+                    FindButtonId::ToggleRegex => {
+                        self.state.find.options.regex = !self.state.find.options.regex;
+                        self.state.find.invalidate();
+                        self.state.refresh_find_matches();
+                    }
+                    FindButtonId::ToggleCase => {
+                        self.state.find.options.case_sensitive =
+                            !self.state.find.options.case_sensitive;
+                        self.state.find.invalidate();
+                        self.state.refresh_find_matches();
+                    }
+                    FindButtonId::ToggleWholeWord => {
+                        self.state.find.options.whole_word = !self.state.find.options.whole_word;
+                        self.state.find.invalidate();
+                        self.state.refresh_find_matches();
+                    }
+                    FindButtonId::ToggleWrap => {
+                        self.state.find.options.wrap_around = !self.state.find.options.wrap_around;
+                    }
+                    FindButtonId::ToggleInSelection => {
+                        self.state.toggle_in_selection();
+                    }
+                    FindButtonId::TogglePreserveCase => {
+                        self.state.find.options.preserve_case =
+                            !self.state.find.options.preserve_case;
+                    }
+                    FindButtonId::FindPrev => {
+                        self.state.find_prev();
+                        self.layout.ensure_cursor_visible(&mut self.state);
+                    }
+                    FindButtonId::FindNext => {
+                        self.state.find_next();
+                        self.layout.ensure_cursor_visible(&mut self.state);
+                    }
+                    FindButtonId::FindAll => {
+                        self.state.find_all_to_cursors();
+                        self.layout.ensure_cursor_visible(&mut self.state);
+                    }
+                    FindButtonId::ReplaceOne => {
+                        self.state.replace_one();
+                        self.layout.ensure_cursor_visible(&mut self.state);
+                    }
+                    FindButtonId::ReplaceAll => {
+                        self.state.replace_all();
+                        self.layout.ensure_cursor_visible(&mut self.state);
+                    }
+                    FindButtonId::Close => {
+                        self.state.find.visible = false;
+                        self.find_has_focus = false;
+                    }
+                }
+                self.request_redraw();
+                return true;
+            }
+        }
+        true
+    }
+
+    /// Vertical scrollbar: jump and start dragging.
+    /// Returns `true` when the click was consumed.
+    fn click_scrollbar(&mut self, click: Click) -> bool {
+        let Click {
+            button,
+            x: mx,
+            y: my,
+            ..
+        } = click;
+        if !(button == MouseButton::Left && self.layout.vscroll_track.contains(mx, my)) {
+            return false;
+        }
+        if self.layout.vscroll_thumb.contains(mx, my) {
+            self.drag = DragMode::Scrollbar {
+                grab_offset_y: my - self.layout.vscroll_thumb.y as f32,
+            };
+        } else {
+            let ratio = ((my - self.layout.vscroll_track.y as f32)
+                / self.layout.vscroll_track.h.max(1) as f32)
+                .clamp(0.0, 1.0);
+            let max_s = self.layout.max_scroll_y(&self.state);
+            self.state.active_doc_mut().scroll_y = ratio * max_s;
+            self.drag = DragMode::Scrollbar {
+                grab_offset_y: self.layout.vscroll_thumb.h as f32 * 0.5,
+            };
+        }
+        self.request_redraw();
+        true
+    }
+
+    /// Text area and gutter: place carets, select words/lines, start drags.
+    /// Returns `true` when the click was consumed.
+    fn click_editor(&mut self, click: Click) -> bool {
+        let Click {
+            button,
+            x: mx,
+            y: my,
+            mods: KeyMods {
+                ctrl, shift, alt, ..
+            },
+            ..
+        } = click;
+        if !(self.layout.editor.contains(mx, my) || self.layout.gutter.contains(mx, my)) {
+            return false;
+        }
+        self.find_has_focus = false;
+
+        let (line, col) = self
+            .layout
+            .pixel_to_line_col(self.state.active_doc(), mx, my);
+        let pos = self.state.active_doc().buffer.line_col_to_char(line, col);
+
+        // Column / box selection via Alt+Left-drag or Middle-drag
+        if (button == MouseButton::Left && alt) || button == MouseButton::Middle {
+            self.state.active_doc_mut().selections = SelectionSet::single(pos);
+            self.drag = DragMode::ColumnSelection {
+                anchor_line: line,
+                anchor_col: col,
+            };
+            self.request_redraw();
+            return true;
+        }
+
+        if button != MouseButton::Left {
+            return true;
+        }
+
+        let now = Instant::now();
+        let close_in_time = now.duration_since(self.last_click_time) < Duration::from_millis(400);
+        let close_in_space = (mx - self.last_click_pos.0).hypot(my - self.last_click_pos.1) < 6.0;
+        if close_in_time && close_in_space {
+            self.click_count = (self.click_count % 3) + 1;
+        } else {
+            self.click_count = 1;
+        }
+        self.last_click_time = now;
+        self.last_click_pos = (mx, my);
+
+        if ctrl {
+            self.state
+                .active_doc_mut()
+                .selections
+                .toggle_or_add_caret(pos);
+        } else if shift {
+            let doc = self.state.active_doc_mut();
+            let anchor = doc.selections.primary().anchor;
+            doc.selections.set_primary(Selection::range(anchor, pos));
+        } else if self.click_count == 2 {
+            let doc = self.state.active_doc_mut();
+            if let Some((ws, we)) = doc.buffer.word_range_at(pos) {
+                doc.selections.set_primary(Selection::range(ws, we));
+            }
+        } else if self.click_count == 3 {
+            let doc = self.state.active_doc_mut();
+            let ls = doc.buffer.line_start_char(line);
+            let le = doc.buffer.line_end_char_with_eol(line);
+            doc.selections.set_primary(Selection::range(ls, le));
+        } else {
+            self.state.active_doc_mut().selections = SelectionSet::single(pos);
+            self.drag = DragMode::TextSelection;
+        }
+        self.request_redraw();
+        true
     }
 
     fn handle_mouse_move(&mut self, x: f32, y: f32) {
@@ -1468,7 +1652,7 @@ impl ApplicationHandler<AppEvent> for EditorApp {
         self.request_redraw();
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::ConfigChanged => {
                 self.state.reload_config();
@@ -1478,6 +1662,11 @@ impl ApplicationHandler<AppEvent> for EditorApp {
                 if self.state.apply_async_event(ev) {
                     self.pending_scroll_to_cursor = true;
                 }
+                // e.g. a quit that was waiting for a save, or Save As for a closing tab
+                if let Some(req) = self.state.take_ui_request() {
+                    self.handle_ui_request(req, event_loop);
+                }
+                self.check_auto_exit_after_wait(event_loop);
                 self.update_title();
                 self.request_redraw();
             }
@@ -1497,15 +1686,16 @@ impl ApplicationHandler<AppEvent> for EditorApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
-        // Blink caret at ~550ms
         let blink_interval = Duration::from_millis(550);
-        if now.duration_since(self.last_caret_toggle) >= blink_interval {
+        let ext_check_interval = Duration::from_secs(2);
+        // Blink caret at ~550ms, only while focused so an idle background window stays asleep
+        if self.window_focused && now.duration_since(self.last_caret_toggle) >= blink_interval {
             self.caret_visible = !self.caret_visible;
             self.last_caret_toggle = now;
             self.request_redraw();
         }
-        // Check external file modifications every 2 seconds
-        if now.duration_since(self.last_ext_check) >= Duration::from_secs(2) {
+        // Back up the session and check for external file modifications every 2 seconds
+        if now.duration_since(self.last_ext_check) >= ext_check_interval {
             self.last_ext_check = now;
             self.state.autosave_session();
             if self.state.check_external_modifications() {
@@ -1513,9 +1703,11 @@ impl ApplicationHandler<AppEvent> for EditorApp {
                 self.request_redraw();
             }
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            self.last_caret_toggle + blink_interval,
-        ));
+        let mut wake = self.last_ext_check + ext_check_interval;
+        if self.window_focused {
+            wake = wake.min(self.last_caret_toggle + blink_interval);
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }
 
     fn window_event(
@@ -1569,10 +1761,17 @@ impl ApplicationHandler<AppEvent> for EditorApp {
                 }
             }
             WindowEvent::Focused(true) => {
+                self.window_focused = true;
                 if self.state.check_external_modifications() {
                     self.update_title();
                 }
                 self.reset_caret_blink();
+                self.request_redraw();
+            }
+            WindowEvent::Focused(false) => {
+                // Leave a steady caret rather than freezing it mid-blink
+                self.window_focused = false;
+                self.caret_visible = true;
                 self.request_redraw();
             }
             _ => {}
@@ -1687,18 +1886,18 @@ mod tests {
 
     #[test]
     fn test_window_title_includes_lowercase_name_and_version() {
-        assert_eq!(APP_TITLE, "subnotepad 0.0.2");
+        assert_eq!(APP_TITLE, "subnotepad 0.0.3");
         let settings = Settings::default();
         let mut doc = Document::new_untitled(1, &settings, "base16-ocean.dark");
-        assert_eq!(format_window_title(&doc), "Untitled — subnotepad 0.0.2");
+        assert_eq!(format_window_title(&doc), "Untitled — subnotepad 0.0.3");
 
         doc.insert_text("x", None);
-        assert_eq!(format_window_title(&doc), "● Untitled — subnotepad 0.0.2");
+        assert_eq!(format_window_title(&doc), "● Untitled — subnotepad 0.0.3");
 
         doc.file_path = Some(PathBuf::from("/tmp/notes.txt"));
         assert_eq!(
             format_window_title(&doc),
-            "● /tmp/notes.txt — subnotepad 0.0.2"
+            "● /tmp/notes.txt — subnotepad 0.0.3"
         );
     }
 

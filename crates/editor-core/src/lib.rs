@@ -17,7 +17,7 @@ pub use async_io::{
     AsyncEvent, AsyncLoadKind, AsyncSink, LoadFailure, LoadedFilePayload, SavedFileMeta,
 };
 pub use config::{Command, KeyStroke, Keymap, Settings};
-pub use document::{CursorMove, Document};
+pub use document::{CursorMove, Document, SaveError, SaveTarget};
 pub use encoding::{EncodingId, LineEnding};
 pub use search::{SearchMatch, SearchOptions};
 pub use selection::{Selection, SelectionSet};

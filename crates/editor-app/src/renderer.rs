@@ -390,7 +390,7 @@ fn render_editor_viewport(
     let find_matches = if state.find.visible {
         state.find.matches.clone()
     } else {
-        Vec::new()
+        Default::default()
     };
     let find_active = state.find.current_match;
 
@@ -426,7 +426,7 @@ fn render_editor_viewport(
     let smart_matches = if settings.smart_highlighting {
         state.smart_highlights()
     } else {
-        Vec::new()
+        Default::default()
     };
 
     let rows: Vec<VisualRow> = {
@@ -542,7 +542,7 @@ fn render_editor_viewport(
         // 3. Draw background overlays (Smart highlights, Find matches, Bracket match, Selections)
         canvas.with_clip(layout.editor, |c| {
             // Smart highlighting
-            for m in &smart_matches {
+            for m in smart_matches.iter() {
                 if m.end <= row_start_char || m.start >= row_end_char {
                     continue;
                 }

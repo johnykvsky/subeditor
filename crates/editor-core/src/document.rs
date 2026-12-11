@@ -1,4 +1,6 @@
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -8,13 +10,16 @@ use std::time::{Instant, SystemTime};
 
 use ropey::Rope;
 
-use crate::async_io::{save_rope_streaming, AsyncLoadKind};
+use crate::async_io::{
+    load_file_streaming, save_rope_streaming, AsyncLoadKind, LoadFailure, LoadedFilePayload,
+    SavedFileMeta,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::buffer::TextBuffer;
 use crate::config::Settings;
-use crate::encoding::{can_encode, decode_bytes, detect_encoding, EncodingId, LineEnding};
-use crate::history::{EditOp, MergeKind, Transaction, UndoHistory};
+use crate::encoding::{can_encode, EncodingId, LineEnding};
+use crate::history::{EditDelta, EditOp, MergeKind, Transaction, UndoHistory};
 use crate::search::{self, SearchMatch, SearchOptions};
 use crate::selection::{Selection, SelectionSet};
 use crate::syntax::{SyntaxCache, SyntaxManager};
@@ -32,6 +37,97 @@ pub enum CursorMove {
     DocEnd,
     PageUp(usize),
     PageDown(usize),
+}
+
+/// How many recent edits `Document::edits_since` can replay.
+const EDIT_JOURNAL_LEN: usize = 64;
+
+/// Why a save did not start or did not finish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveError {
+    /// The buffer has no file yet; ask the user for a path.
+    NeedsSaveAs,
+    /// A save of this buffer is already running; this one runs once it finishes.
+    Queued,
+    /// Refused before writing: read-only, still loading, or a confirmation is needed.
+    Refused(String),
+    /// Writing to disk failed.
+    Io(String),
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SaveError::NeedsSaveAs => f.write_str("File has no path yet (use Save As)"),
+            SaveError::Queued => f.write_str("Save queued (previous save still in progress)"),
+            SaveError::Refused(m) | SaveError::Io(m) => f.write_str(m),
+        }
+    }
+}
+
+impl From<SaveError> for String {
+    fn from(e: SaveError) -> Self {
+        e.to_string()
+    }
+}
+
+/// What a save writes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveTarget {
+    /// The document's own file, in its current encoding.
+    Current,
+    /// A new path chosen by the user; the document moves there on success.
+    As(PathBuf),
+    /// The document's own file, re-encoded; the encoding is adopted on success.
+    WithEncoding(EncodingId),
+}
+
+/// Identifies one save and carries what is needed to record its outcome.
+#[derive(Debug, Clone)]
+pub struct SaveTicket {
+    pub save_id: u64,
+    pub path: PathBuf,
+    /// Undo state being written, so edits made meanwhile stay unsaved.
+    pub state_id: u64,
+    pub encoding: EncodingId,
+    pub line_ending: LineEnding,
+    pub is_save_as: bool,
+}
+
+/// A prepared save: an $O(1)$ snapshot of the text plus its ticket.
+pub struct SaveJob {
+    pub rope: Rope,
+    pub ticket: SaveTicket,
+}
+
+impl SaveJob {
+    /// Write the snapshot to disk (blocking).
+    pub fn write(&self) -> Result<SavedFileMeta, String> {
+        save_rope_streaming(
+            &self.rope,
+            &self.ticket.path,
+            self.ticket.encoding,
+            self.ticket.line_ending,
+        )
+    }
+}
+
+/// Decode `path` on the calling thread with the same pipeline background loads use.
+pub(crate) fn load_blocking(
+    path: &Path,
+    forced_encoding: Option<EncodingId>,
+    settings: &Settings,
+) -> Result<LoadedFilePayload, LoadFailure> {
+    load_file_streaming(
+        path,
+        forced_encoding,
+        settings.fallback_encoding_id(),
+        settings.default_line_ending_id(),
+        settings.large_file_threshold_mb,
+        settings.detect_indentation,
+        &AtomicBool::new(false),
+        |_, _| {},
+    )
 }
 
 /// In-flight background file load attached to a placeholder / reloading `Document`.
@@ -91,6 +187,8 @@ pub struct Document {
     pub save_queued: bool,
     /// `(line, col)` (1-based) to jump to once background loading finishes.
     pub pending_goto: Option<(usize, Option<usize>)>,
+    /// Recent edits as `(version after, deltas)`, for remapping stored positions.
+    edit_journal: VecDeque<(u64, Vec<EditDelta>)>,
 }
 
 impl Document {
@@ -127,6 +225,7 @@ impl Document {
             saving: None,
             save_queued: false,
             pending_goto: None,
+            edit_journal: VecDeque::new(),
         }
     }
 
@@ -148,6 +247,7 @@ impl Document {
         doc
     }
 
+    /// Open `path` on the calling thread.
     pub fn open_from_path(
         id: u64,
         path: PathBuf,
@@ -155,105 +255,92 @@ impl Document {
         syntax_mgr: &SyntaxManager,
         theme_syntax_name: &str,
     ) -> io::Result<Self> {
-        let meta = fs::metadata(&path)?;
-        let size_bytes = meta.len();
-        let mtime = meta.modified().ok();
-        let raw_bytes = fs::read(&path)?;
-        let default_eol = settings.default_line_ending_id();
+        let payload = load_blocking(&path, None, settings).map_err(io::Error::from)?;
+        let syntax = Self::initial_syntax(settings, syntax_mgr, Some(&path), &payload);
+        let mut doc = Self::new_untitled(id, settings, theme_syntax_name);
+        doc.file_path = Some(path);
+        doc.apply_load(payload, AsyncLoadKind::InitialOpen, settings);
+        doc.set_syntax(syntax, theme_syntax_name);
+        Ok(doc)
+    }
 
-        // Fast zero-copy path for standard UTF-8 (with or without BOM) & LF files
-        let (buffer, encoding, line_ending) = if !raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            match String::from_utf8(raw_bytes) {
-                Ok(utf8_str) => {
-                    if !utf8_str.as_bytes().contains(&b'\r') {
-                        let eol = if utf8_str.as_bytes().contains(&b'\n') {
-                            LineEnding::Lf
-                        } else {
-                            default_eol
-                        };
-                        (TextBuffer::from_str(&utf8_str), EncodingId::Utf8, eol)
-                    } else {
-                        let (norm, eol) = LineEnding::detect_and_normalize(&utf8_str, default_eol);
-                        drop(utf8_str);
-                        (TextBuffer::from_str(&norm), EncodingId::Utf8, eol)
-                    }
-                }
-                Err(err) => {
-                    let bytes = err.into_bytes();
-                    let enc = detect_encoding(&bytes, settings.fallback_encoding_id());
-                    let (decoded, _) = decode_bytes(&bytes, enc);
-                    drop(bytes);
-                    let (norm, eol) = LineEnding::detect_and_normalize(&decoded, default_eol);
-                    drop(decoded);
-                    (TextBuffer::from_str(&norm), enc, eol)
-                }
-            }
-        } else {
-            let enc = detect_encoding(&raw_bytes, settings.fallback_encoding_id());
-            let (decoded, _) = decode_bytes(&raw_bytes, enc);
-            drop(raw_bytes);
-            let (norm, eol) = LineEnding::detect_and_normalize(&decoded, default_eol);
-            drop(decoded);
-            (TextBuffer::from_str(&norm), enc, eol)
-        };
-
-        let threshold_bytes = settings.large_file_threshold_mb.saturating_mul(1024 * 1024);
-        let is_large_file = threshold_bytes > 0 && size_bytes >= threshold_bytes;
-
-        let syntax_name = if is_large_file || !settings.syntax_highlighting {
+    /// Syntax for newly opened text: plain for large files or when highlighting is off.
+    pub fn initial_syntax(
+        settings: &Settings,
+        syntax_mgr: &SyntaxManager,
+        path: Option<&Path>,
+        payload: &LoadedFilePayload,
+    ) -> String {
+        if is_large_size(settings, payload.disk_size_bytes) || !settings.syntax_highlighting {
             "Plain Text".to_string()
         } else {
-            let head = buffer.slice_to_string(0, buffer.len_chars().min(2048));
-            syntax_mgr.detect_syntax(Some(&path), &head)
-        };
+            syntax_mgr.detect_syntax(path, &payload.head_sample)
+        }
+    }
 
-        let (insert_spaces, tab_size) = if settings.detect_indentation && !is_large_file {
-            buffer
-                .detect_indentation()
-                .unwrap_or((settings.insert_spaces, settings.tab_size))
+    /// Install freshly decoded file contents and return a status message. A reload keeps the
+    /// cursor line and is one undoable step; an open or re-decode starts a fresh history.
+    pub fn apply_load(
+        &mut self,
+        p: LoadedFilePayload,
+        kind: AsyncLoadKind,
+        settings: &Settings,
+    ) -> String {
+        let is_large = is_large_size(settings, p.disk_size_bytes);
+        let is_initial = kind == AsyncLoadKind::InitialOpen;
+        let prev_pos = self.buffer.char_to_line_col(self.selections.primary().head);
+
+        if kind == AsyncLoadKind::Reload {
+            self.replace_with_disk_content(p.buffer);
         } else {
-            (settings.insert_spaces, settings.tab_size)
-        };
+            self.buffer = p.buffer;
+            self.history.clear();
+        }
+        self.encoding = p.encoding;
+        self.line_ending = p.line_ending;
+        self.disk_size_bytes = p.disk_size_bytes;
+        self.last_mtime = p.mtime;
+        self.externally_modified = false;
+        self.is_large_file = is_large;
+        if is_large {
+            self.word_wrap = false;
+        } else if is_initial {
+            self.word_wrap = settings.word_wrap;
+        }
+        if is_initial && settings.detect_indentation && !is_large {
+            if let Some((spaces, size)) = p.detected_indent {
+                self.insert_spaces = spaces;
+                self.tab_size = size;
+            }
+        }
+        self.syntax_cache.invalidate_from(0);
+        self.wrap_index.get_mut().invalidate_from(0);
+        self.version += 1;
 
-        let word_wrap = if is_large_file {
-            false
+        let pos = if let Some((line, col)) = self.pending_goto.take() {
+            self.buffer
+                .line_col_to_char(line.saturating_sub(1), col.unwrap_or(1).saturating_sub(1))
+        } else if is_initial {
+            0
         } else {
-            settings.word_wrap
+            self.buffer.line_col_to_char(prev_pos.0, prev_pos.1)
         };
+        self.selections = SelectionSet::single(pos);
 
-        Ok(Self {
-            id,
-            buffer,
-            selections: SelectionSet::single(0),
-            history: UndoHistory::new(),
-            encoding,
-            line_ending,
-            file_path: Some(path),
-            title_override: None,
-            read_only: false,
-            pinned: false,
-            wait_tokens: Vec::new(),
-            syntax_name: syntax_name.clone(),
-            syntax_cache: SyntaxCache::new(syntax_name, theme_syntax_name.into()),
-            tab_size,
-            insert_spaces,
-            word_wrap,
-            is_large_file,
-            disk_size_bytes: size_bytes,
-            last_mtime: mtime,
-            externally_modified: false,
-            overwrite_warned_mtime: None,
-            lossy_warned: None,
-            noticed_mtime: None,
-            wrap_index: RefCell::default(),
-            scroll_y: 0.0,
-            scroll_x: 0.0,
-            version: 0,
-            loading: None,
-            saving: None,
-            save_queued: false,
-            pending_goto: None,
-        })
+        let enc = p.encoding.short_name();
+        match kind {
+            AsyncLoadKind::InitialOpen => format!(
+                "Opened {} ({enc}, {}{})",
+                self.display_title(),
+                p.line_ending.display_name(),
+                if is_large { ", Large File Mode" } else { "" }
+            ),
+            AsyncLoadKind::Reload => format!("Reloaded ({enc})"),
+            AsyncLoadKind::ReopenWithEncoding(_) if p.had_decode_errors => {
+                format!("Reopened as {enc} (contains replacement characters)")
+            }
+            AsyncLoadKind::ReopenWithEncoding(_) => format!("Reopened as {enc}"),
+        }
     }
 
     pub fn display_title(&self) -> String {
@@ -287,38 +374,15 @@ impl Document {
     pub fn reopen_with_encoding(
         &mut self,
         enc: EncodingId,
-        default_eol: LineEnding,
+        settings: &Settings,
     ) -> Result<String, String> {
-        let Some(ref path) = self.file_path else {
+        let Some(path) = self.file_path.clone() else {
             self.encoding = enc;
             return Ok(format!("Encoding set to {}", enc.display_name()));
         };
-
-        let raw_bytes = fs::read(path).map_err(|e| format!("Failed to read file: {e}"))?;
-        let meta = fs::metadata(path).ok();
-        let (decoded, had_errors) = decode_bytes(&raw_bytes, enc);
-        let (normalized, line_ending) = LineEnding::detect_and_normalize(&decoded, default_eol);
-
-        self.buffer = TextBuffer::from_str(&normalized);
-        self.selections = SelectionSet::single(0);
-        self.history.clear();
-        self.encoding = enc;
-        self.line_ending = line_ending;
-        self.disk_size_bytes = raw_bytes.len() as u64;
-        self.last_mtime = meta.and_then(|m| m.modified().ok());
-        self.externally_modified = false;
-        self.syntax_cache.invalidate_from(0);
-        self.wrap_index.get_mut().invalidate_from(0);
-        self.version += 1;
-
-        if had_errors {
-            Ok(format!(
-                "Reopened as {} (contains replacement characters)",
-                enc.short_name()
-            ))
-        } else {
-            Ok(format!("Reopened as {}", enc.short_name()))
-        }
+        let payload = load_blocking(&path, Some(enc), settings)
+            .map_err(|e| format!("Failed to read file: {}", io::Error::from(e)))?;
+        Ok(self.apply_load(payload, AsyncLoadKind::ReopenWithEncoding(enc), settings))
     }
 
     /// Reload file from disk using auto-detected encoding.
@@ -326,22 +390,9 @@ impl Document {
         let Some(path) = self.file_path.clone() else {
             return Err("Buffer has no file on disk".into());
         };
-        let raw_bytes = fs::read(&path).map_err(|e| format!("Failed to reload: {e}"))?;
-        let enc = detect_encoding(&raw_bytes, settings.fallback_encoding_id());
-        let (decoded, _) = decode_bytes(&raw_bytes, enc);
-        let (normalized, eol) =
-            LineEnding::detect_and_normalize(&decoded, settings.default_line_ending_id());
-
-        self.replace_with_disk_content(TextBuffer::from_str(&normalized));
-        self.encoding = enc;
-        self.line_ending = eol;
-        self.disk_size_bytes = raw_bytes.len() as u64;
-        self.last_mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
-        self.externally_modified = false;
-        self.syntax_cache.invalidate_from(0);
-        self.wrap_index.get_mut().invalidate_from(0);
-        self.version += 1;
-        Ok(format!("Reloaded ({})", enc.short_name()))
+        let payload = load_blocking(&path, None, settings)
+            .map_err(|e| format!("Failed to reload: {}", io::Error::from(e)))?;
+        Ok(self.apply_load(payload, AsyncLoadKind::Reload, settings))
     }
 
     /// Swap in text just read from disk as a single undoable step, leaving the document clean.
@@ -439,124 +490,144 @@ impl Document {
         ))
     }
 
-    pub fn save(&mut self, trim_trailing: bool) -> Result<String, String> {
-        if self.read_only {
-            return Err("Buffer is read-only".into());
-        }
-        let Some(path) = self.file_path.clone() else {
-            return Err("NEEDS_SAVE_AS".into());
-        };
-        self.confirm_overwrite()?;
-        self.confirm_lossy(self.encoding)?;
-        self.write_to_path(&path, self.encoding, trim_trailing)
-    }
-
-    pub fn save_as(
+    /// Check that a save may run, optionally trim whitespace, and snapshot the text in $O(1)$.
+    /// The document counts as saving until `finish_save` records the outcome.
+    pub fn prepare_save(
         &mut self,
-        path: PathBuf,
-        trim_trailing: bool,
-        auto_syntax: bool,
-        syntax_mgr: &SyntaxManager,
-        theme_syntax_name: &str,
-    ) -> Result<String, String> {
-        self.confirm_lossy(self.encoding)?;
-        let msg = self.write_to_path(&path, self.encoding, trim_trailing)?;
-        self.file_path = Some(path.clone());
-        self.title_override = None;
-        self.read_only = false;
-        if auto_syntax {
-            let head = self
-                .buffer
-                .slice_to_string(0, self.buffer.len_chars().min(2048));
-            let detected = syntax_mgr.detect_syntax(Some(&path), &head);
-            self.set_syntax(detected, theme_syntax_name);
-        }
-        Ok(msg)
-    }
-
-    /// Save with a specific encoding (Sublime's "Save with Encoding").
-    pub fn save_with_encoding(
-        &mut self,
-        enc: EncodingId,
-        trim_trailing: bool,
-    ) -> Result<String, String> {
-        if self.read_only {
-            return Err("Buffer is read-only".into());
-        }
-        self.confirm_overwrite()?;
-        if self.file_path.is_some() {
-            self.confirm_lossy(enc)?;
-        }
-        self.encoding = enc;
-        if let Some(path) = self.file_path.clone() {
-            self.write_to_path(&path, enc, trim_trailing)
-        } else {
-            self.history.mark_dirty_always();
-            Ok(format!(
-                "Encoding set to {} (save file to write)",
-                enc.short_name()
-            ))
-        }
-    }
-
-    fn write_to_path(
-        &mut self,
-        path: &Path,
-        enc: EncodingId,
-        trim_trailing: bool,
-    ) -> Result<String, String> {
-        if trim_trailing {
-            self.trim_trailing_whitespace();
-        }
-        let meta = save_rope_streaming(self.buffer.rope(), path, enc, self.line_ending)?;
-        self.encoding = enc;
-        self.disk_size_bytes = meta.bytes_written;
-        self.last_mtime = meta.mtime;
-        self.externally_modified = false;
-        self.history.mark_saved();
-        if meta.had_unrepresentable {
-            Ok(format!(
-                "Saved as {} (warning: some chars were unrepresentable)",
-                enc.short_name()
-            ))
-        } else {
-            Ok(format!(
-                "Saved ({}, {})",
-                enc.short_name(),
-                self.line_ending.display_name()
-            ))
-        }
-    }
-
-    /// Prepare a non-blocking save: optionally trims whitespace, then captures an $O(1)$ `Rope`
-    /// snapshot plus the undo-state ID being written. Returns `Ok(None)` if a save is already in
-    /// flight (the request is queued and re-run on completion).
-    pub fn prepare_async_save(
-        &mut self,
+        target: &SaveTarget,
         trim_trailing: bool,
         save_id: u64,
-    ) -> Result<Option<(Rope, PathBuf, u64)>, String> {
-        if self.read_only {
-            return Err("Buffer is read-only".into());
-        }
+    ) -> Result<SaveJob, SaveError> {
         if self.loading.is_some() {
-            return Err("File is still loading".into());
+            return Err(SaveError::Refused("File is still loading".into()));
         }
-        let Some(path) = self.file_path.clone() else {
-            return Err("NEEDS_SAVE_AS".into());
+        let (path, encoding, is_save_as) = match target {
+            SaveTarget::As(p) => (p.clone(), self.encoding, true),
+            SaveTarget::Current | SaveTarget::WithEncoding(_) => {
+                if self.read_only {
+                    return Err(SaveError::Refused("Buffer is read-only".into()));
+                }
+                let Some(path) = self.file_path.clone() else {
+                    return Err(SaveError::NeedsSaveAs);
+                };
+                let enc = match target {
+                    SaveTarget::WithEncoding(e) => *e,
+                    _ => self.encoding,
+                };
+                (path, enc, false)
+            }
         };
         if self.saving.is_some() {
-            self.save_queued = true;
-            return Ok(None);
+            if *target == SaveTarget::Current {
+                self.save_queued = true;
+                return Err(SaveError::Queued);
+            }
+            return Err(SaveError::Refused(
+                "Another save of this file is still in progress".into(),
+            ));
         }
-        self.confirm_overwrite()?;
-        self.confirm_lossy(self.encoding)?;
+        if !is_save_as {
+            self.confirm_overwrite().map_err(SaveError::Refused)?;
+        }
+        self.confirm_lossy(encoding).map_err(SaveError::Refused)?;
         if trim_trailing {
             self.trim_trailing_whitespace();
         }
         let state_id = self.history.begin_async_save();
         self.saving = Some(save_id);
-        Ok(Some((self.buffer.rope().clone(), path, state_id)))
+        Ok(SaveJob {
+            rope: self.buffer.rope().clone(),
+            ticket: SaveTicket {
+                save_id,
+                path,
+                state_id,
+                encoding,
+                line_ending: self.line_ending,
+                is_save_as,
+            },
+        })
+    }
+
+    /// Record the outcome of a save started by `prepare_save`.
+    pub fn finish_save(
+        &mut self,
+        t: &SaveTicket,
+        result: Result<SavedFileMeta, String>,
+    ) -> Result<String, SaveError> {
+        if self.saving == Some(t.save_id) {
+            self.saving = None;
+        }
+        match result {
+            Ok(meta) => {
+                self.history.complete_async_save(t.state_id);
+                self.encoding = t.encoding;
+                self.disk_size_bytes = meta.bytes_written;
+                self.last_mtime = meta.mtime;
+                self.externally_modified = false;
+                if t.is_save_as {
+                    self.file_path = Some(t.path.clone());
+                    self.title_override = None;
+                    self.read_only = false;
+                }
+                Ok(if meta.had_unrepresentable {
+                    format!(
+                        "Saved as {} (warning: some chars were unrepresentable)",
+                        t.encoding.short_name()
+                    )
+                } else {
+                    format!(
+                        "Saved ({}, {})",
+                        t.encoding.short_name(),
+                        t.line_ending.display_name()
+                    )
+                })
+            }
+            Err(e) => {
+                self.history.clear_pending_async_save(t.state_id);
+                Err(SaveError::Io(e))
+            }
+        }
+    }
+
+    /// Save on the calling thread.
+    pub fn save_blocking(
+        &mut self,
+        target: SaveTarget,
+        trim_trailing: bool,
+    ) -> Result<String, SaveError> {
+        let job = self.prepare_save(&target, trim_trailing, 0)?;
+        let result = job.write();
+        self.finish_save(&job.ticket, result)
+    }
+
+    pub fn save(&mut self, trim_trailing: bool) -> Result<String, SaveError> {
+        self.save_blocking(SaveTarget::Current, trim_trailing)
+    }
+
+    /// Save with a specific encoding (Sublime's "Save with Encoding"). An untitled buffer just
+    /// adopts the encoding for its first save.
+    pub fn save_with_encoding(
+        &mut self,
+        enc: EncodingId,
+        trim_trailing: bool,
+    ) -> Result<String, SaveError> {
+        if let Some(msg) = self.set_encoding_if_untitled(enc) {
+            return Ok(msg);
+        }
+        self.save_blocking(SaveTarget::WithEncoding(enc), trim_trailing)
+    }
+
+    /// For an untitled, editable buffer: adopt `enc` for the first save and return a status.
+    pub fn set_encoding_if_untitled(&mut self, enc: EncodingId) -> Option<String> {
+        if self.read_only || self.file_path.is_some() {
+            return None;
+        }
+        self.encoding = enc;
+        self.history.mark_dirty_always();
+        Some(format!(
+            "Encoding set to {} (save file to write)",
+            enc.short_name()
+        ))
     }
 
     pub fn set_line_ending(&mut self, eol: LineEnding) {
@@ -566,10 +637,43 @@ impl Document {
         }
     }
 
-    fn bump_edit(&mut self, earliest_line: usize) {
+    /// Invalidate caches from the first changed line, bump `version`, and journal the edits.
+    fn bump_edit(&mut self, deltas: Vec<EditDelta>) {
+        // Text before the smallest start is untouched, so its line is still valid after the edit
+        let earliest = deltas.iter().map(|d| d.start).min().unwrap_or(0);
+        let earliest_line = self.buffer.char_to_line_col(earliest).0;
         self.syntax_cache.invalidate_from(earliest_line);
         self.wrap_index.get_mut().invalidate_from(earliest_line);
         self.version += 1;
+        self.edit_journal.push_back((self.version, deltas));
+        if self.edit_journal.len() > EDIT_JOURNAL_LEN {
+            self.edit_journal.pop_front();
+        }
+    }
+
+    /// The edits applied since `version`, in order, or `None` when they are no longer known
+    /// (too old, or the text was replaced wholesale, e.g. by a reload).
+    pub fn edits_since(&self, version: u64) -> Option<Vec<EditDelta>> {
+        if version > self.version {
+            return None;
+        }
+        let needed = usize::try_from(self.version - version).ok()?;
+        if needed > self.edit_journal.len() {
+            return None;
+        }
+        let recent = self
+            .edit_journal
+            .iter()
+            .skip(self.edit_journal.len() - needed);
+        let mut out = Vec::new();
+        for (expect, (v, deltas)) in (version + 1..).zip(recent) {
+            // A gap means the text changed without a journaled edit (e.g. a reload)
+            if *v != expect {
+                return None;
+            }
+            out.extend_from_slice(deltas);
+        }
+        Some(out)
     }
 
     /// Apply a batch of non-overlapping edits `(start_char, end_char, replacement)` atomically.
@@ -584,22 +688,42 @@ impl Document {
             return 0;
         }
         let before = self.selections.clone();
+        let len = self.buffer.len_chars();
         edits.sort_by_key(|(s, e, _)| (*s, *e));
 
-        let earliest_char = edits[0].0.min(self.buffer.len_chars());
-        let earliest_line = self.buffer.char_to_line_col(earliest_char).0;
+        // Merge overlapping ranges (e.g. word deletes from neighbouring carets reaching into each
+        // other) so no text is removed twice
+        let mut merged: Vec<(usize, usize, String)> = Vec::with_capacity(edits.len());
+        for (start, end, replacement) in edits {
+            let start = start.min(len);
+            let end = end.clamp(start, len);
+            if let Some(last) = merged.last_mut() {
+                if start < last.1 {
+                    last.1 = last.1.max(end);
+                    last.2.push_str(&replacement);
+                    continue;
+                }
+            }
+            merged.push((start, end, replacement));
+        }
 
-        let mut ops = Vec::with_capacity(edits.len());
-        let mut resulting_carets = Vec::with_capacity(edits.len());
+        let mut ops = Vec::with_capacity(merged.len());
+        let mut deltas = Vec::with_capacity(merged.len());
+        let mut resulting_carets = Vec::with_capacity(merged.len());
 
         // Apply in reverse order so earlier indices remain valid
-        for (start, end, replacement) in edits.into_iter().rev() {
+        for (start, end, replacement) in merged.into_iter().rev() {
             let removed = self.buffer.remove(start, end);
             if !replacement.is_empty() {
                 self.buffer.insert(start, &replacement);
             }
             let ins_len = replacement.chars().count();
-            resulting_carets.push((start, end.saturating_sub(start), ins_len));
+            resulting_carets.push((start, end - start, ins_len));
+            deltas.push(EditDelta {
+                start,
+                removed: end - start,
+                inserted: ins_len,
+            });
             ops.push(EditOp {
                 start,
                 removed,
@@ -635,7 +759,7 @@ impl Document {
             merge_kind,
             timestamp: Instant::now(),
         });
-        self.bump_edit(earliest_line);
+        self.bump_edit(deltas);
         count
     }
 
@@ -992,12 +1116,17 @@ impl Document {
             return;
         }
         let mut edits = Vec::new();
+        let mut duplicated_line = None;
         for sel in self.selections.selections() {
             if !sel.is_empty() {
                 let text = self.buffer.slice_to_string(sel.start(), sel.end());
                 edits.push((sel.end(), sel.end(), text));
             } else {
                 let (line, _) = self.buffer.char_to_line_col(sel.head);
+                // Several carets on one line duplicate it once (selections are sorted)
+                if duplicated_line.replace(line) == Some(line) {
+                    continue;
+                }
                 let line_text = self.buffer.line_text_no_eol(line);
                 let end = self.buffer.line_end_char_no_eol(line);
                 edits.push((end, end, format!("\n{line_text}")));
@@ -1362,26 +1491,35 @@ impl Document {
     }
 
     pub fn undo(&mut self) -> bool {
-        if let Some(restored) = self.history.undo(&mut self.buffer) {
-            self.selections = restored;
-            self.selections.clamp(self.buffer.len_chars());
-            self.bump_edit(0);
-            true
-        } else {
-            false
+        if self.read_only {
+            return false;
         }
+        let Some((restored, deltas)) = self.history.undo(&mut self.buffer) else {
+            return false;
+        };
+        self.selections = restored;
+        self.selections.clamp(self.buffer.len_chars());
+        self.bump_edit(deltas);
+        true
     }
 
     pub fn redo(&mut self) -> bool {
-        if let Some(restored) = self.history.redo(&mut self.buffer) {
-            self.selections = restored;
-            self.selections.clamp(self.buffer.len_chars());
-            self.bump_edit(0);
-            true
-        } else {
-            false
+        if self.read_only {
+            return false;
         }
+        let Some((restored, deltas)) = self.history.redo(&mut self.buffer) else {
+            return false;
+        };
+        self.selections = restored;
+        self.selections.clamp(self.buffer.len_chars());
+        self.bump_edit(deltas);
+        true
     }
+}
+
+fn is_large_size(settings: &Settings, size_bytes: u64) -> bool {
+    let threshold = settings.large_file_threshold_mb.saturating_mul(1024 * 1024);
+    threshold > 0 && size_bytes >= threshold
 }
 
 #[cfg(test)]

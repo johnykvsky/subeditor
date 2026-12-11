@@ -1,11 +1,12 @@
-//! Regression tests for Replace All, whitespace trimming, reload undo and change detection.
+//! Regression tests for Replace All, whitespace trimming, reload undo, change detection,
+//! multi-cursor edits and the Find "In Selection" scope.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use editor_core::test_support::isolate_config_dir;
-use editor_core::{search::MAX_FIND_MATCHES, Command, EditorState};
+use editor_core::{search::MAX_FIND_MATCHES, Command, EditorState, Selection, SelectionSet};
 
 fn empty_state() -> EditorState {
     isolate_config_dir();
@@ -133,4 +134,89 @@ fn smart_highlights_follow_edits() {
     state.active_doc_mut().go_to_line_col(1, Some(1));
     state.active_doc_mut().quick_add_next();
     assert_eq!(state.smart_highlights().len(), first + 1);
+}
+
+fn carets(state: &mut EditorState, positions: &[usize]) {
+    let sels = positions.iter().map(|&p| Selection::caret(p)).collect();
+    state.active_doc_mut().selections = SelectionSet::from_vec(sels, 0);
+}
+
+#[test]
+fn word_deletes_from_neighbouring_carets_remove_each_char_once() {
+    let mut state = empty_state();
+    state.active_doc_mut().insert_text("hello world", None);
+
+    // Both carets reach back to the start of "hello"
+    carets(&mut state, &[3, 5]);
+    state.active_doc_mut().backspace(true);
+    assert_eq!(text(&state), " world");
+    state.active_doc_mut().undo();
+    assert_eq!(text(&state), "hello world");
+
+    // Both carets reach forward to the end of "hello"
+    carets(&mut state, &[0, 2]);
+    state.active_doc_mut().delete_forward(true);
+    assert_eq!(text(&state), " world");
+}
+
+#[test]
+fn duplicating_with_two_carets_on_one_line_copies_it_once() {
+    let mut state = empty_state();
+    state.active_doc_mut().insert_text("abc\nxyz", None);
+    carets(&mut state, &[0, 2]);
+    state.active_doc_mut().duplicate_lines();
+    assert_eq!(text(&state), "abc\nabc\nxyz");
+}
+
+#[test]
+fn undo_leaves_a_read_only_buffer_alone() {
+    let mut state = empty_state();
+    state.active_doc_mut().insert_text("typed", None);
+    state.active_doc_mut().read_only = true;
+    assert!(!state.active_doc_mut().undo());
+    assert_eq!(text(&state), "typed");
+}
+
+/// Select lines 1-2 of "foo foo\nfoo\nfoo" and open Replace, which scopes Find to them.
+fn replace_in_first_two_lines(replacement: &str) -> EditorState {
+    let mut state = empty_state();
+    state
+        .active_doc_mut()
+        .insert_text("foo foo\nfoo\nfoo", None);
+    state.active_doc_mut().selections = SelectionSet::from_selection(Selection::range(0, 11));
+    state.open_find_panel(true);
+    assert!(state.find.options.in_selection);
+    state.find.find_input.set_text("foo".into());
+    state.find.replace_input.set_text(replacement.into());
+    state.find.invalidate();
+    state
+}
+
+#[test]
+fn find_scope_follows_replacements_inside_it() {
+    let mut state = replace_in_first_two_lines("x");
+    for _ in 0..10 {
+        state.replace_one();
+    }
+    // The shrinking replacements must not pull the third line into the scope
+    assert_eq!(text(&state), "x x\nx\nfoo");
+
+    let mut state = replace_in_first_two_lines("quux");
+    for _ in 0..10 {
+        state.replace_one();
+    }
+    // Growing replacements keep every original match in scope, and only those
+    assert_eq!(text(&state), "quux quux\nquux\nfoo");
+}
+
+#[test]
+fn find_scope_is_dropped_when_switching_tabs() {
+    let mut state = replace_in_first_two_lines("x");
+    state.execute_command(Command::NewTab);
+    state
+        .active_doc_mut()
+        .insert_text("foo foo foo foo foo foo foo", None);
+    state.refresh_find_matches_blocking();
+    assert!(!state.find.options.in_selection);
+    assert_eq!(state.find.matches.len(), 7);
 }

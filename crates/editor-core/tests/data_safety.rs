@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use editor_core::test_support::isolate_config_dir;
+use editor_core::test_support::{channel_sink, isolate_config_dir, pump_until};
 use editor_core::{config::config_dir, Command, ConfirmChoice, EditorState, EncodingId, UiRequest};
 
 /// Point the config directory at a throwaway location and serialize tests, since they share it.
@@ -213,5 +213,152 @@ fn closing_with_save_keeps_the_tab_when_characters_would_be_lost() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "original");
     assert!(state.active_doc().is_dirty());
     assert!(state.active_doc().file_path.is_some());
+    let _ = fs::remove_file(&path);
+}
+
+/// An editor whose loads, saves and backups run in the background, with `path` open.
+fn open_async(
+    path: &Path,
+) -> (
+    EditorState,
+    std::sync::mpsc::Receiver<editor_core::AsyncEvent>,
+) {
+    let (sink, rx) = channel_sink();
+    let state = EditorState::new_with_sink(&[(path.to_path_buf(), None, None)], false, Some(sink));
+    (state, rx)
+}
+
+/// A file big enough to be loaded on a background thread.
+fn write_large_file(path: &Path) -> String {
+    let text: String = (0..30_000).map(|i| format!("line {i:05}\n")).collect();
+    assert!(text.len() as u64 >= editor_core::workspace::ASYNC_LOAD_MIN_BYTES);
+    fs::write(path, &text).unwrap();
+    text
+}
+
+#[test]
+fn quit_waits_for_a_running_save_then_quits() {
+    let _g = isolated();
+    let path = temp_path("quit_wait.txt");
+    fs::write(&path, "original").unwrap();
+    let (mut state, rx) = open_async(&path);
+    state.persists_session = false;
+    state.active_doc_mut().insert_text("new ", None);
+
+    assert_eq!(state.execute_command(Command::Save), UiRequest::None);
+    assert!(state.any_save_in_flight());
+    assert_eq!(state.execute_command(Command::Quit), UiRequest::None);
+
+    pump_until(&mut state, &rx, |s| !s.any_save_in_flight());
+    assert_eq!(state.take_ui_request(), Some(UiRequest::Quit));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new original");
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn saving_from_the_close_prompt_closes_the_tab_once_written() {
+    let _g = isolated();
+    let path = temp_path("close_save.txt");
+    fs::write(&path, "original").unwrap();
+    let (mut state, rx) = open_async(&path);
+    state.active_doc_mut().insert_text("new ", None);
+
+    state.execute_command(Command::CloseTab);
+    assert_eq!(
+        state.resolve_confirm_close(ConfirmChoice::Save),
+        UiRequest::None
+    );
+    let is_open = |s: &EditorState| s.documents.iter().any(|d| d.file_path.is_some());
+    assert!(is_open(&state), "stays open until the save succeeds");
+
+    pump_until(&mut state, &rx, |s| !is_open(s));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new original");
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn save_as_is_refused_while_the_file_is_loading() {
+    let _g = isolated();
+    let path = temp_path("still_loading.txt");
+    let target = temp_path("still_loading_copy.txt");
+    let _ = fs::remove_file(&target);
+    write_large_file(&path);
+    let (sink, rx) = channel_sink();
+    let mut state = EditorState::new_with_sink(&[], false, Some(sink));
+    state.open_file(path.clone());
+    assert!(state.active_doc().loading.is_some());
+
+    state.finish_save_as(target.clone());
+    assert!(
+        !target.exists(),
+        "the empty placeholder must not be written"
+    );
+
+    pump_until(&mut state, &rx, |s| s.active_doc().loading.is_none());
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn save_all_queues_behind_a_running_save() {
+    let _g = isolated();
+    let path = temp_path("save_all.txt");
+    fs::write(&path, "original").unwrap();
+    let (mut state, rx) = open_async(&path);
+    state.active_doc_mut().insert_text("one ", None);
+    state.execute_command(Command::Save);
+    state.active_doc_mut().insert_text("two ", None);
+    state.execute_command(Command::SaveAll);
+    assert!(state.active_doc().save_queued);
+
+    pump_until(&mut state, &rx, |s| !s.any_save_in_flight());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "one two original");
+    assert!(!state.active_doc().is_dirty());
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn background_autosave_survives_a_crash() {
+    let _g = isolated();
+    let (sink, rx) = channel_sink();
+    let mut state = EditorState::new_with_sink(&[], false, Some(sink));
+    state
+        .active_doc_mut()
+        .insert_text("written off-thread", None);
+    state.autosave_session();
+    assert!(state.session_backup_in_flight());
+    pump_until(&mut state, &rx, |s| !s.session_backup_in_flight());
+    drop(state);
+
+    let restored = EditorState::new_with_options(&[], true);
+    assert_eq!(
+        restored.active_doc().buffer.to_string_full(),
+        "written off-thread"
+    );
+}
+
+#[test]
+fn large_restored_tabs_load_in_the_background() {
+    let _g = isolated();
+    let path = temp_path("large_restore.txt");
+    let text = write_large_file(&path);
+    let mut state = open(&path);
+    state.active_doc_mut().go_to_line_col(101, Some(4));
+    state.save_session().unwrap();
+    drop(state);
+
+    let (sink, rx) = channel_sink();
+    let mut restored = EditorState::new_with_sink(&[], true, Some(sink));
+    assert!(
+        restored.active_doc().loading.is_some(),
+        "startup doesn't wait"
+    );
+
+    pump_until(&mut restored, &rx, |s| s.active_doc().loading.is_none());
+    let doc = restored.active_doc();
+    assert_eq!(doc.buffer.to_string_full(), text);
+    assert_eq!(
+        doc.buffer.char_to_line_col(doc.selections.primary().head),
+        (100, 3)
+    );
     let _ = fs::remove_file(&path);
 }

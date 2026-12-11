@@ -25,9 +25,10 @@ fn test_reopen_and_save_with_encoding_end_to_end() {
     state.open_file(path.clone());
 
     // Reopen explicitly with Windows-1250
+    let settings = state.settings.clone();
     let msg = state
         .active_doc_mut()
-        .reopen_with_encoding(EncodingId::Windows1250, LineEnding::Lf)
+        .reopen_with_encoding(EncodingId::Windows1250, &settings)
         .unwrap();
     assert!(msg.contains("Windows-1250"));
     assert_eq!(state.active_doc().line_ending, LineEnding::Crlf);

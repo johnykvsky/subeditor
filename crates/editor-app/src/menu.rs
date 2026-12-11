@@ -1,4 +1,6 @@
-use editor_core::{Command, EditorState, EncodingId, LineEnding, PaletteMode, UiRequest, UiTheme};
+use editor_core::{
+    Command, EditorState, EncodingId, LineEnding, PaletteMode, SaveTarget, UiRequest, UiTheme,
+};
 
 #[derive(Debug, Clone)]
 pub enum MenuAction {
@@ -428,12 +430,8 @@ pub fn execute_menu_action(state: &mut EditorState, action: MenuAction) -> UiReq
             UiRequest::None
         }
         MenuAction::SaveEncoding(enc) => {
-            let trim = state.settings.trim_trailing_white_space_on_save;
-            match state.active_doc_mut().save_with_encoding(enc, trim) {
-                Ok(msg) => state.set_status(msg),
-                Err(e) => state.set_status(e),
-            }
-            UiRequest::None
+            let idx = state.active_tab;
+            state.save_doc(idx, SaveTarget::WithEncoding(enc), None)
         }
         MenuAction::SetLineEnding(eol) => {
             state.active_doc_mut().set_line_ending(eol);

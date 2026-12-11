@@ -19,6 +19,37 @@ pub enum MergeKind {
     DeleteForward,
 }
 
+/// Position shift caused by one applied edit, in the order edits were applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditDelta {
+    pub start: usize,
+    pub removed: usize,
+    pub inserted: usize,
+}
+
+impl EditDelta {
+    /// Where `pos` ends up after this edit. A position inside the replaced text (or exactly at a
+    /// pure insertion point) goes to the end of the new text when `assoc_end`, else to its start.
+    pub fn map(&self, pos: usize, assoc_end: bool) -> usize {
+        let end = self.start + self.removed;
+        if self.removed == 0 && pos == self.start {
+            if assoc_end {
+                pos + self.inserted
+            } else {
+                pos
+            }
+        } else if pos < self.start {
+            pos
+        } else if pos >= end {
+            pos - self.removed + self.inserted
+        } else if assoc_end {
+            self.start + self.inserted
+        } else {
+            self.start
+        }
+    }
+}
+
 /// An undoable group of edits (e.g., typing a word, multi-cursor edit, or Replace All).
 #[derive(Debug, Clone)]
 pub struct Transaction {
@@ -211,9 +242,11 @@ impl UndoHistory {
         self.undo_stack.push(tx);
     }
 
-    /// Undo the latest transaction, mutating `buffer` and returning the restored `SelectionSet`.
-    pub fn undo(&mut self, buffer: &mut TextBuffer) -> Option<SelectionSet> {
+    /// Undo the latest transaction, mutating `buffer`. Returns the restored `SelectionSet` and the
+    /// edits made, in application order.
+    pub fn undo(&mut self, buffer: &mut TextBuffer) -> Option<(SelectionSet, Vec<EditDelta>)> {
         let tx = self.undo_stack.pop()?;
+        let mut deltas = Vec::with_capacity(tx.ops.len());
         for op in tx.ops.iter().rev() {
             let ins_len = op.inserted.chars().count();
             if ins_len > 0 {
@@ -222,15 +255,22 @@ impl UndoHistory {
             if !op.removed.is_empty() {
                 buffer.insert(op.start, &op.removed);
             }
+            deltas.push(EditDelta {
+                start: op.start,
+                removed: ins_len,
+                inserted: op.removed.chars().count(),
+            });
         }
         let restored = tx.before.clone();
         self.redo_stack.push(tx);
-        Some(restored)
+        Some((restored, deltas))
     }
 
-    /// Redo the latest undone transaction, mutating `buffer` and returning the restored `SelectionSet`.
-    pub fn redo(&mut self, buffer: &mut TextBuffer) -> Option<SelectionSet> {
+    /// Redo the latest undone transaction, mutating `buffer`. Returns the restored `SelectionSet`
+    /// and the edits made, in application order.
+    pub fn redo(&mut self, buffer: &mut TextBuffer) -> Option<(SelectionSet, Vec<EditDelta>)> {
         let tx = self.redo_stack.pop()?;
+        let mut deltas = Vec::with_capacity(tx.ops.len());
         for op in &tx.ops {
             let rem_len = op.removed.chars().count();
             if rem_len > 0 {
@@ -239,10 +279,15 @@ impl UndoHistory {
             if !op.inserted.is_empty() {
                 buffer.insert(op.start, &op.inserted);
             }
+            deltas.push(EditDelta {
+                start: op.start,
+                removed: rem_len,
+                inserted: op.inserted.chars().count(),
+            });
         }
         let restored = tx.after.clone();
         self.undo_stack.push(tx);
-        Some(restored)
+        Some((restored, deltas))
     }
 }
 
@@ -282,5 +327,30 @@ mod tests {
         hist.redo(&mut buf);
         assert_eq!(buf.to_string_full(), "hello world");
         assert!(!hist.is_dirty());
+    }
+
+    #[test]
+    fn test_edit_delta_maps_positions() {
+        // "abcdef": replace "cd" (2..4) with "XYZ"
+        let d = EditDelta {
+            start: 2,
+            removed: 2,
+            inserted: 3,
+        };
+        assert_eq!(d.map(1, false), 1);
+        assert_eq!(d.map(2, false), 2);
+        assert_eq!(d.map(3, false), 2);
+        assert_eq!(d.map(3, true), 5);
+        assert_eq!(d.map(4, true), 5);
+        assert_eq!(d.map(6, false), 7);
+
+        // Pure insertion at 2: a range start stays before it, a range end moves past it
+        let ins = EditDelta {
+            start: 2,
+            removed: 0,
+            inserted: 4,
+        };
+        assert_eq!(ins.map(2, false), 2);
+        assert_eq!(ins.map(2, true), 6);
     }
 }

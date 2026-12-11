@@ -11,8 +11,10 @@ use encoding_rs::CoderResult;
 use ropey::{Rope, RopeBuilder};
 
 use crate::buffer::TextBuffer;
+use crate::document::{SaveJob, SaveTicket};
 use crate::encoding::{detect_encoding, EncodingId, LineEnding};
 use crate::search::{self, CancellableSearchError, SearchMatch, SearchOptions, MAX_FIND_MATCHES};
+use crate::session::SessionJobResult;
 
 const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -37,9 +39,19 @@ pub enum LoadFailure {
     Error(String),
 }
 
+impl From<LoadFailure> for io::Error {
+    fn from(f: LoadFailure) -> Self {
+        match f {
+            LoadFailure::NotFound => io::Error::from(io::ErrorKind::NotFound),
+            LoadFailure::Cancelled => io::Error::new(io::ErrorKind::Interrupted, "load cancelled"),
+            LoadFailure::Error(e) => io::Error::other(e),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AsyncLoadKind {
-    InitialOpen { is_cli_target: bool },
+    InitialOpen,
     Reload,
     ReopenWithEncoding(EncodingId),
 }
@@ -69,14 +81,10 @@ pub enum AsyncEvent {
     },
     FileSaved {
         doc_id: u64,
-        save_id: u64,
-        path: PathBuf,
-        saved_state_id: u64,
-        encoding: EncodingId,
-        line_ending: LineEnding,
-        is_save_as: bool,
+        ticket: SaveTicket,
         result: Result<SavedFileMeta, String>,
     },
+    SessionSaved(SessionJobResult),
     SearchCompleted {
         generation: u64,
         doc_id: u64,
@@ -318,7 +326,7 @@ where
     }
 }
 
-fn finalize_loaded_payload(
+pub(crate) fn finalize_loaded_payload(
     rope: Rope,
     encoding: EncodingId,
     line_ending: LineEnding,
@@ -974,28 +982,13 @@ fn encode_and_write_piece<W: Write>(
 }
 
 /// Spawn a non-blocking background file save worker writing an $O(1)$ `Rope` snapshot to disk.
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_file_save(
-    doc_id: u64,
-    save_id: u64,
-    rope: Rope,
-    path: PathBuf,
-    saved_state_id: u64,
-    encoding: EncodingId,
-    line_ending: LineEnding,
-    is_save_as: bool,
-    sink: AsyncSink,
-) {
+/// Write `job` on a background thread and report the outcome via `sink`.
+pub fn spawn_file_save(doc_id: u64, job: SaveJob, sink: AsyncSink) {
     thread::spawn(move || {
-        let result = save_rope_streaming(&rope, &path, encoding, line_ending);
+        let result = job.write();
         sink(AsyncEvent::FileSaved {
             doc_id,
-            save_id,
-            path,
-            saved_state_id,
-            encoding,
-            line_ending,
-            is_save_as,
+            ticket: job.ticket,
             result,
         });
     });
