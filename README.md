@@ -11,13 +11,13 @@ Built specifically for **instant file viewing, log/config inspection, and surgic
 ## Highlights
 
 - **Non-Blocking Background I/O & Search** — Files ≥ 256 KB open on a streaming worker thread (256 KB chunks, incremental decode + EOL normalization straight into the rope, live `Loading 42%` status, cancelled if you close the tab); `Ctrl+S` snapshots the buffer in O(1) and writes it off-thread via a temp file + atomic rename while you keep typing (edits made mid-save correctly stay unsaved); Find and Smart Highlighting scan an O(1) rope snapshot on a cancellable worker that aborts stale queries as soon as you type the next character.
-- **Instant Cold Startup (~36 ms)** — Custom minimal ARGB canvas (`winit` + `softbuffer` + `cosmic-text`) with event-driven 0% idle CPU rendering and HiDPI fractional scaling (Wayland & X11).
+- **Instant Cold Startup (~36 ms)** — Custom minimal ARGB canvas (`winit` + `softbuffer` + `cosmic-text`) with event-driven 0% idle CPU rendering and HiDPI fractional scaling (Wayland, X11 & macOS).
 - **Large File & Long Line Ready** — Backed by a B-tree rope (`ropey`) with zero-copy UTF-8 loading, a configurable large-file guard, and horizontal visible-column windowing (opens a **50 MB / 440k-line** log in **~113 ms** and a **5 MB single-line minified JSON** in **~61 ms**).
 - **First-Class Encoding & Line Endings** — Automatic BOM + statistical (`chardetng`) encoding detection, **Reopen with Encoding**, and **Save with Encoding** across **42 encodings** (UTF-8, UTF-8 BOM, UTF-16 LE/BE, UTF-32 LE/BE, Windows-1250..1258, ISO-8859-1..16, KOI8-R/U, Mac Roman/Cyrillic, Shift-JIS, EUC-JP, ISO-2022-JP, GBK, GB18030, Big5, EUC-KR, Windows-874), plus `LF` / `CRLF` / `CR` conversion.
 - **Sublime-Style Find & Replace** — Non-modal bottom bar (`Ctrl+F` / `Ctrl+H`), multi-line inputs (`Shift+Enter`), live match highlighting & match counter (`3 of 42`), Regex (with lookaround/backreference support), Case Sensitive, Whole Word, Wrap, In Selection, **Preserve Case** (`foo`→`bar`, `Foo`→`Bar`, `FOO`→`BAR`), **Find All → Multi-Cursor** (`Alt+Enter`), search history, and single-step Undo for *Replace All*.
 - **Multi-Cursor & Rectangular Selection** — `Ctrl+Click` carets, `Ctrl+D` (add next), `Ctrl+K, Ctrl+D` (skip next), `Alt+F3` (select all occurrences), `Alt+Drag` / Middle-drag / `Alt+Shift+Arrows` column box selection, smart 1-to-1 line multi-cursor paste, and an Overwrite/Insert toggle (`Ins`).
 - **Whole-File Scrollbar Ticks** — Subtle 0-px-overhead markers inside the scrollbar track showing all Find matches, Smart Highlights, and cursor positions across the entire file.
-- **JSONC Configuration with Live Hot-Reload** — Configure everything via `~/.config/subnotepad/settings.json` and `~/.config/subnotepad/keymap.json` (`//` comments supported). Saving reloads settings, fonts, keybindings, and themes immediately.
+- **JSONC Configuration with Live Hot-Reload** — Configure everything via `settings.json` and `keymap.json` in the config directory (`~/.config/subnotepad/` on Linux, `~/Library/Application Support/subnotepad/` on macOS; `//` comments supported). Saving reloads settings, fonts, keybindings, and themes immediately.
 - **Single-Instance CLI, `stdin` Piping & `$EDITOR` Wait Mode** — Opens files (`file:line:col`) as tabs in your existing window over a Unix domain socket (`-n` for a standalone window), accepts piped terminal output (`dmesg | subnotepad -`), and supports `-w` / `--wait` for `git commit` / `$EDITOR`.
 - **Hot Exit & Tab Pinning** — Automatically restores open tabs, cursor/scroll positions, and unsaved scratch buffers across restarts; prompts (*Save / Don't Save / Cancel*) when closing dirty tabs; supports pinned tabs and a right-click tab context menu.
 - **Zero-Dependency Native Syntax Highlighting & Themes** — Plain text by default with an opt-in, single-pass `O(N)` Rust syntax scanner (`< 1 ms` & `~0.2 MB` overhead when enabled; no heavy grammar blobs or regex backtracking). Tailored for config & data formats (`INI / Config` / Git Config / `*.sample`, `JSON` / `JSONC`, `YAML`, `TOML`, `Shell / Env`, `Markdown`, `XML / HTML`) plus common languages, across 5 built-in themes (*Dark Mariana*, *Dark Monokai*, *Dark Solarized*, *Light Clean*, *Light Solarized*).
@@ -64,9 +64,15 @@ Measured head-to-head on Linux (`X11`, isolated clean config for both editors, n
 
 ## Building & Installation
 
-### Prerequisites (Linux)
+### Prerequisites
+
+**Linux**
 - Rust toolchain (`rustc` / `cargo`, edition 2021)
 - Standard system libraries: `fontconfig`, `freetype`, and `xkbcommon` / `wayland` / `X11`
+
+**macOS**
+- Rust toolchain (`rustc` / `cargo`, edition 2021) — no extra system libraries needed
+- Xcode Command Line Tools (already installed with the Rust toolchain on most Macs) and Xcode's `iconutil` for building the `.app` bundle
 
 ### Build & Run
 ```bash
@@ -80,11 +86,19 @@ make run-release ARGS="README.md:1"
 make test
 ```
 
-### Install Locally (`~/.local/bin` + Linux `.desktop` Launcher)
+### Install Locally
+
+**Linux** (`~/.local/bin` + `.desktop` launcher):
 ```bash
 make install
 ```
-*(Override `PREFIX=/usr/local` if you prefer a system-wide install, or run `make uninstall` to remove.)*
+*(Override `PREFIX=/usr/local` for a system-wide install, or run `make uninstall` to remove.)*
+
+**macOS** (`~/Applications/subnotepad.app` + `~/.local/bin/subnotepad` CLI symlink):
+```bash
+make install-macos
+```
+*(Override `APPDIR=/Applications` to install for all users on the machine. `make bundle-macos` only builds `dist/subnotepad.app`; `make uninstall-macos` removes the app and CLI symlink.)*
 
 ---
 
@@ -110,7 +124,7 @@ git commit
 
 ## Default Keyboard Shortcuts
 
-All shortcuts can be customized in `~/.config/subnotepad/keymap.json` (accessible via **Preferences → Key Bindings (User JSON)**).
+All shortcuts can be customized in `keymap.json` in the config directory (accessible via **Preferences → Key Bindings (User JSON)**). On macOS, `Cmd` takes the place of `Ctrl` in every shortcut below (keymap entries can use either `ctrl+` or `cmd+`), and the editor follows the standard macOS text bindings: `Cmd+←/→` to line start/end, `Cmd+↑/↓` to document start/end, `Cmd+Backspace` / `Cmd+Delete` to delete to line start/end, `Option+←/→` by word, `Option+Backspace` / `Option+Delete` to delete a word, and `Option+Shift+Arrows` to extend by word instead of column selection (`Option+Drag` still selects a column). `Option`+letter types characters as in other Mac apps (`ą`, `@`, `Ω`, ...), so word wrap is `Cmd+Option+Z` there; recent-tab switching stays on `Ctrl+Tab`, because `Cmd+Tab` belongs to the system app switcher. Menus and the command palette show macOS names (`Cmd`, `Option`, `Return`). Files can be opened from Finder (double-click, **Open With**) or by dropping them on the Dock icon; they open as tabs in the running window.
 
 | Shortcut | Action |
 |---|---|
@@ -134,8 +148,8 @@ All shortcuts can be customized in `~/.config/subnotepad/keymap.json` (accessibl
 | `Ctrl+Shift+D` / `Ctrl+Shift+K` | Duplicate Line / Delete Line |
 | `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | Move Line(s) Up / Down |
 | `Ctrl+]` / `Ctrl+[` | Indent / Unindent Lines |
-| `Ins` | Toggle Overwrite / Insert Mode (`INS` / `OVR`) |
-| `Alt+Z` | Toggle Word Wrap |
+| `Ins` (macOS: `Cmd+Option+O`) | Toggle Overwrite / Insert Mode (`INS` / `OVR`, or click the status bar pill) |
+| `Alt+Z` (macOS: `Cmd+Option+Z`) | Toggle Word Wrap |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` / `Ctrl+Wheel` | Zoom In / Out / Reset |
 | `Esc` | Dismiss open popup / Find bar / multi-cursors, or Quit editor |
 
@@ -143,7 +157,7 @@ All shortcuts can be customized in `~/.config/subnotepad/keymap.json` (accessibl
 
 ## Configuration (`settings.json`)
 
-Configuration lives in `~/.config/subnotepad/settings.json` (openable via **Preferences → Settings (User JSON)** alongside **Settings (Default Reference)**). Changes apply immediately on save:
+Configuration lives in `settings.json` in the config directory (`~/.config/subnotepad/settings.json` on Linux, `~/Library/Application Support/subnotepad/settings.json` on macOS; openable via **Preferences → Settings (User JSON)** alongside **Settings (Default Reference)**). Changes apply immediately on save:
 
 ```jsonc
 {

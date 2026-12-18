@@ -1,7 +1,10 @@
 mod canvas;
 mod ipc;
 mod layout;
+#[cfg(target_os = "macos")]
+mod macos_open;
 mod menu;
+mod platform;
 mod renderer;
 
 use std::cell::Cell;
@@ -140,7 +143,8 @@ enum DragMode {
     },
 }
 
-/// Modifier keys held during a key press (`ctrl` includes the Super / Cmd key).
+/// Modifier keys held during a key press (`ctrl` is the primary command modifier:
+/// Cmd on macOS, Ctrl or Super elsewhere).
 #[derive(Clone, Copy)]
 struct KeyMods {
     ctrl: bool,
@@ -383,11 +387,7 @@ impl EditorApp {
                 }
             }
             UiRequest::OpenFolderInFileManager(dir) => {
-                #[cfg(target_os = "macos")]
-                let opener = "open";
-                #[cfg(not(target_os = "macos"))]
-                let opener = "xdg-open";
-                let _ = std::process::Command::new(opener).arg(dir).spawn();
+                platform::open_in_file_manager(&dir);
             }
             UiRequest::Quit => self.save_session_and_exit(event_loop),
         }
@@ -448,7 +448,13 @@ impl EditorApp {
         self.request_redraw();
     }
 
-    fn handle_key(&mut self, logical_key: &Key, text: Option<&str>, event_loop: &ActiveEventLoop) {
+    fn handle_key(
+        &mut self,
+        logical_key: &Key,
+        plain_key: &Key,
+        text: Option<&str>,
+        event_loop: &ActiveEventLoop,
+    ) {
         self.reset_caret_blink();
         if self.menu_state.has_any_popup() {
             if matches!(logical_key, Key::Named(NamedKey::Escape)) {
@@ -459,9 +465,21 @@ impl EditorApp {
             self.menu_state.close();
         }
         let mods = KeyMods {
-            ctrl: self.modifiers.control_key() || self.modifiers.super_key(),
+            ctrl: platform::is_primary_modifier_for_key(self.modifiers, logical_key),
             shift: self.modifiers.shift_key(),
             alt: self.modifiers.alt_key(),
+        };
+        // Only text that a key press really types reaches the buffer and inputs
+        let text = platform::typed_text(self.modifiers, text);
+        let option_text = platform::option_types_text(self.modifiers, logical_key, text);
+        if option_text {
+            self.state.pending_chord = None;
+        }
+        // On macOS Option changes the character a key types; shortcuts match the plain key
+        let stroke_key = if platform::MACOS && mods.alt {
+            plain_key
+        } else {
+            logical_key
         };
 
         if self.state.confirm_close.is_some() {
@@ -469,7 +487,7 @@ impl EditorApp {
         } else if self.state.palette.visible {
             self.handle_palette_key(logical_key, text, mods, event_loop);
         } else if self.handle_escape_key(logical_key, mods)
-            || self.handle_keymap_key(logical_key, mods, event_loop)
+            || (!option_text && self.handle_keymap_key(stroke_key, mods, event_loop))
         {
             // Handled
         } else if self.is_find_focused() {
@@ -548,7 +566,7 @@ impl EditorApp {
         mods: KeyMods,
         event_loop: &ActiveEventLoop,
     ) {
-        let KeyMods { ctrl, shift, alt } = mods;
+        let KeyMods { ctrl, shift, .. } = mods;
         match logical_key {
             Key::Named(NamedKey::Escape) => {
                 self.state.palette.visible = false;
@@ -593,10 +611,8 @@ impl EditorApp {
                 self.handle_ui_request(UiRequest::PasteFromClipboard, event_loop);
             }
             _ => {
-                if !ctrl && !alt {
-                    if let Some(t) = text {
-                        self.insert_palette_text(t);
-                    }
+                if let Some(t) = text {
+                    self.insert_palette_text(t);
                 }
             }
         }
@@ -781,10 +797,8 @@ impl EditorApp {
                 self.handle_ui_request(UiRequest::PasteFromClipboard, event_loop);
             }
             _ => {
-                if !ctrl && !alt {
-                    if let Some(t) = text {
-                        self.insert_find_text(t);
-                    }
+                if let Some(t) = text {
+                    self.insert_find_text(t);
                 }
             }
         }
@@ -813,28 +827,44 @@ impl EditorApp {
                 }
             }
             Key::Named(NamedKey::ArrowLeft) => {
-                if alt && shift {
+                if platform::MACOS {
+                    if ctrl {
+                        self.state.move_cursors(CursorMove::LineStart, shift, false);
+                    } else {
+                        self.state.move_cursors(CursorMove::Left, shift, alt);
+                    }
+                } else if alt && shift {
                     self.extend_column_cursor(0, -1);
                 } else {
                     self.state.move_cursors(CursorMove::Left, shift, ctrl);
                 }
             }
             Key::Named(NamedKey::ArrowRight) => {
-                if alt && shift {
+                if platform::MACOS {
+                    if ctrl {
+                        self.state.move_cursors(CursorMove::End, shift, false);
+                    } else {
+                        self.state.move_cursors(CursorMove::Right, shift, alt);
+                    }
+                } else if alt && shift {
                     self.extend_column_cursor(0, 1);
                 } else {
                     self.state.move_cursors(CursorMove::Right, shift, ctrl);
                 }
             }
             Key::Named(NamedKey::ArrowUp) => {
-                if alt && shift {
+                if platform::MACOS && ctrl {
+                    self.state.move_cursors(CursorMove::DocStart, shift, false);
+                } else if !platform::MACOS && alt && shift {
                     self.extend_column_cursor(-1, 0);
                 } else {
                     self.state.move_cursors(CursorMove::Up, shift, false);
                 }
             }
             Key::Named(NamedKey::ArrowDown) => {
-                if alt && shift {
+                if platform::MACOS && ctrl {
+                    self.state.move_cursors(CursorMove::DocEnd, shift, false);
+                } else if !platform::MACOS && alt && shift {
                     self.extend_column_cursor(1, 0);
                 } else {
                     self.state.move_cursors(CursorMove::Down, shift, false);
@@ -865,11 +895,21 @@ impl EditorApp {
                     .move_cursors(CursorMove::PageDown(page_lines), shift, false);
             }
             Key::Named(NamedKey::Backspace) => {
-                self.state.active_doc_mut().backspace(ctrl);
+                if platform::MACOS && ctrl {
+                    self.state.active_doc_mut().backspace_to_line_start();
+                } else {
+                    let by_word = if platform::MACOS { alt } else { ctrl };
+                    self.state.active_doc_mut().backspace(by_word);
+                }
                 self.state.find.invalidate();
             }
             Key::Named(NamedKey::Delete) => {
-                self.state.active_doc_mut().delete_forward(ctrl);
+                if platform::MACOS && ctrl {
+                    self.state.active_doc_mut().delete_to_line_end();
+                } else {
+                    let by_word = if platform::MACOS { alt } else { ctrl };
+                    self.state.active_doc_mut().delete_forward(by_word);
+                }
                 self.state.find.invalidate();
             }
             Key::Named(NamedKey::Enter) => {
@@ -886,10 +926,8 @@ impl EditorApp {
                 self.state.find.invalidate();
             }
             _ => {
-                if !ctrl && !alt {
-                    if let Some(t) = text {
-                        self.insert_editor_text(t);
-                    }
+                if let Some(t) = text {
+                    self.insert_editor_text(t);
                 }
             }
         }
@@ -925,7 +963,7 @@ impl EditorApp {
             x: self.mouse_pos.0,
             y: self.mouse_pos.1,
             mods: KeyMods {
-                ctrl: self.modifiers.control_key() || self.modifiers.super_key(),
+                ctrl: platform::is_primary_modifier(self.modifiers),
                 shift: self.modifiers.shift_key(),
                 alt: self.modifiers.alt_key(),
             },
@@ -1896,7 +1934,21 @@ impl ApplicationHandler<AppEvent> for EditorApp {
                 // Ignore synthetic X11 FocusIn key-down events (e.g. the Enter key still held
                 // down in the terminal when our window maps in ~86ms!)
                 if !is_synthetic && event.state == ElementState::Pressed {
-                    self.handle_key(&event.logical_key, event.text.as_deref(), event_loop);
+                    // The key as if no modifier were held: on macOS Option changes the character
+                    // (Option+Z types `Ω`), but Cmd+Option+Z must still match `ctrl+alt+z`.
+                    #[cfg(target_os = "macos")]
+                    let plain_key = {
+                        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+                        event.key_without_modifiers()
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let plain_key = event.logical_key.clone();
+                    self.handle_key(
+                        &event.logical_key,
+                        &plain_key,
+                        event.text.as_deref(),
+                        event_loop,
+                    );
                 }
             }
             WindowEvent::Ime(ime) => self.handle_ime(ime, event_loop),
@@ -2008,6 +2060,13 @@ fn format_window_title(doc: &Document) -> String {
 }
 
 fn main() {
+    // Old macOS versions pass a `-psn_<serial>` process id to apps started by Finder
+    // (only there: elsewhere such an argument may be a real file name)
+    #[cfg(target_os = "macos")]
+    let args = CliArgs::parse_from(
+        std::env::args_os().filter(|a| !a.to_string_lossy().starts_with("-psn_")),
+    );
+    #[cfg(not(target_os = "macos"))]
     let args = CliArgs::parse();
 
     let mut read_stdin = false;
@@ -2034,6 +2093,19 @@ fn main() {
         wait: args.wait,
     };
 
+    // Finder / the Dock started a second copy while a window is open: its documents arrive as
+    // an AppKit event, not in argv, so wait for them and pass them on instead of exiting now
+    #[cfg(target_os = "macos")]
+    if !args.new_window
+        && ipc_req.files.is_empty()
+        && ipc_req.stdin_bytes.is_none()
+        && macos_open::launched_by_launch_services()
+        && ipc::running_instance_alive()
+    {
+        macos_open::relay_to_running_instance();
+        return;
+    }
+
     // By default, forward files / stdin pipe to an already-running subnotepad window
     if !args.new_window && ipc::try_forward_to_running_instance(&ipc_req) {
         return;
@@ -2043,6 +2115,16 @@ fn main() {
         .build()
         .expect("create event loop");
     let proxy = event_loop.create_proxy();
+
+    // Documents opened from Finder / the Dock (also the ones this launch was started for)
+    #[cfg(target_os = "macos")]
+    {
+        let open_proxy = proxy.clone();
+        macos_open::install(move |paths| {
+            let req = macos_open::open_request(paths);
+            let _ = open_proxy.send_event(AppEvent::IpcOpen(req, None));
+        });
+    }
 
     let mut app = EditorApp::new(ipc_req, !args.new_window, proxy);
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2076,18 +2158,18 @@ mod tests {
 
     #[test]
     fn test_window_title_includes_lowercase_name_and_version() {
-        assert_eq!(APP_TITLE, "subnotepad 0.0.4");
+        assert_eq!(APP_TITLE, "subnotepad 0.0.5");
         let settings = Settings::default();
         let mut doc = Document::new_untitled(1, &settings, "base16-ocean.dark");
-        assert_eq!(format_window_title(&doc), "Untitled — subnotepad 0.0.4");
+        assert_eq!(format_window_title(&doc), "Untitled — subnotepad 0.0.5");
 
         doc.insert_text("x", None);
-        assert_eq!(format_window_title(&doc), "● Untitled — subnotepad 0.0.4");
+        assert_eq!(format_window_title(&doc), "● Untitled — subnotepad 0.0.5");
 
         doc.file_path = Some(PathBuf::from("/tmp/notes.txt"));
         assert_eq!(
             format_window_title(&doc),
-            "● /tmp/notes.txt — subnotepad 0.0.4"
+            "● /tmp/notes.txt — subnotepad 0.0.5"
         );
     }
 

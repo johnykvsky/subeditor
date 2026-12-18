@@ -2,25 +2,38 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use editor_core::{config::config_dir, IpcOpenRequest};
 
+/// Unix domain socket paths must fit within `sun_path` (104 bytes on macOS, 108 on Linux).
+/// Keep a safety margin for the terminating NUL.
+const MAX_SOCKET_PATH_LEN: usize = 96;
+
+fn socket_path_fits(path: &Path) -> bool {
+    path.as_os_str().len() <= MAX_SOCKET_PATH_LEN
+}
+
 pub fn instance_socket_path() -> PathBuf {
     let dir = config_dir();
     let _ = fs::create_dir_all(&dir);
     let candidate = dir.join("instance.sock");
-    // Unix domain socket paths must fit within SUN_PATH (~104-108 bytes)
-    if candidate.as_os_str().len() <= 96 {
-        candidate
+    if socket_path_fits(&candidate) {
+        return candidate;
+    }
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "user".into());
+    // macOS temp dirs live under /var/folders/<...>/T, which can be long enough to overflow
+    // sun_path; /tmp is always short and shared.
+    let fallback = std::env::temp_dir().join(format!("subnotepad-{user}.sock"));
+    if socket_path_fits(&fallback) {
+        fallback
     } else {
-        let user = std::env::var("USER")
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| "user".into());
-        std::env::temp_dir().join(format!("subnotepad-{user}.sock"))
+        PathBuf::from("/tmp").join(format!("subnotepad-{user}.sock"))
     }
 }
 
@@ -34,6 +47,13 @@ impl Drop for WaitStreamOnDrop {
         let _ = self.0.flush();
         let _ = self.0.shutdown(Shutdown::Both);
     }
+}
+
+/// Whether a primary instance is listening. The probe connection sends nothing, which the
+/// server reads as an empty request line and ignores.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn running_instance_alive() -> bool {
+    UnixStream::connect(instance_socket_path()).is_ok()
 }
 
 /// Try sending `req` to an already-running primary subnotepad instance.

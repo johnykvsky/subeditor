@@ -41,6 +41,26 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+  test-macos:
+    name: macOS build, clippy and tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Formatting is checked once in the Linux job (rustfmt covers the macOS-only code too)
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
   bench:
     name: Performance budgets
     runs-on: ubuntu-latest

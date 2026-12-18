@@ -408,6 +408,21 @@ impl Command {
     }
 }
 
+/// Default shortcut for Toggle Word Wrap.
+const WORD_WRAP_KEYS: &str = if cfg!(target_os = "macos") {
+    "ctrl+alt+z"
+} else {
+    "alt+z"
+};
+
+/// Default shortcut for Toggle Overwrite: the Insert key, which Mac keyboards don't have, so
+/// Cmd+Option+O there (the Insert key still works when one is attached).
+const OVERWRITE_KEYS: &str = if cfg!(target_os = "macos") {
+    "ctrl+alt+o"
+} else {
+    "insert"
+};
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct KeyStroke {
     pub ctrl: bool,
@@ -450,19 +465,37 @@ impl KeyStroke {
         })
     }
 
+    /// Label shown in menus and the command palette, in the platform's own words:
+    /// `Ctrl+Alt+S` on Linux, `Cmd+Option+S` on macOS.
     pub fn display(&self) -> String {
-        let mut parts = Vec::new();
+        self.display_on(cfg!(target_os = "macos"))
+    }
+
+    fn display_on(&self, macos: bool) -> String {
+        let mut parts: Vec<&str> = Vec::new();
         if self.ctrl {
-            parts.push("Ctrl");
+            // On macOS the primary modifier is Cmd, except Tab, which takes the physical Ctrl
+            // key there (Cmd+Tab is the system app switcher)
+            parts.push(if macos && self.key != "tab" {
+                "Cmd"
+            } else {
+                "Ctrl"
+            });
         }
         if self.alt {
-            parts.push("Alt");
+            parts.push(if macos { "Option" } else { "Alt" });
         }
         if self.shift {
             parts.push("Shift");
         }
         let k = match self.key.as_str() {
+            "enter" if macos => "Return".to_string(),
             "enter" => "Enter".to_string(),
+            // The Mac keyboard labels Backspace "delete" and forward delete "fn+delete"
+            "backspace" if macos => "Delete".to_string(),
+            "backspace" => "Backspace".to_string(),
+            "delete" if macos => "Fn+Delete".to_string(),
+            "delete" => "Del".to_string(),
             "escape" => "Esc".to_string(),
             "insert" => "Ins".to_string(),
             "tab" => "Tab".to_string(),
@@ -470,6 +503,10 @@ impl KeyStroke {
             "pagedown" => "PgDn".to_string(),
             "up" => "Up".to_string(),
             "down" => "Down".to_string(),
+            "left" => "Left".to_string(),
+            "right" => "Right".to_string(),
+            "home" => "Home".to_string(),
+            "end" => "End".to_string(),
             other => other.to_uppercase(),
         };
         parts.push(&k);
@@ -539,7 +576,7 @@ impl Keymap {
             (&["ctrl+shift+down"], Command::MoveLineDown),
             (&["ctrl+]"], Command::IndentLines),
             (&["ctrl+["], Command::UnindentLines),
-            (&["insert"], Command::ToggleOverwrite),
+            (&[OVERWRITE_KEYS], Command::ToggleOverwrite),
             (&["ctrl+d"], Command::QuickAddNext),
             (&["ctrl+k", "ctrl+d"], Command::QuickSkipNext),
             (&["alt+f3"], Command::SelectAllOccurrences),
@@ -552,7 +589,6 @@ impl Keymap {
             (&["ctrl+e"], Command::UseSelectionForFind),
             (&["ctrl+g"], Command::OpenGoToLine),
             (&["ctrl+shift+p"], Command::OpenCommandPalette),
-            (&["alt+z"], Command::ToggleWordWrap),
             (&["ctrl+="], Command::ZoomIn),
             (&["ctrl+-"], Command::ZoomOut),
             (&["ctrl+0"], Command::ZoomReset),
@@ -562,6 +598,13 @@ impl Keymap {
 
         for &(keys, cmd) in defaults {
             km.bind(keys, cmd);
+        }
+        // Option+letter types characters on macOS (Option+Z is `ż` on a Polish layout), so
+        // word wrap moves to Cmd+Option+Z there
+        km.bind(&[WORD_WRAP_KEYS], Command::ToggleWordWrap);
+        // Mac keyboards have no Insert key; keep it for full-size / PC keyboards anyway
+        if cfg!(target_os = "macos") {
+            km.bind(&["insert"], Command::ToggleOverwrite);
         }
         km
     }
@@ -709,6 +752,54 @@ mod tests {
             km.lookup_single(&KeyStroke::parse("insert").unwrap()),
             Some(Command::ToggleOverwrite)
         );
-        assert_eq!(km.shortcut_label(Command::ToggleOverwrite), Some("Ins"));
+        let label = if cfg!(target_os = "macos") {
+            "Cmd+Option+O"
+        } else {
+            "Ins"
+        };
+        assert_eq!(km.shortcut_label(Command::ToggleOverwrite), Some(label));
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                km.lookup_single(&KeyStroke::parse("cmd+alt+o").unwrap()),
+                Some(Command::ToggleOverwrite)
+            );
+        }
+    }
+
+    #[test]
+    fn test_shortcut_label_uses_platform_modifier() {
+        let km = Keymap::with_defaults();
+        let expected = if cfg!(target_os = "macos") {
+            "Cmd+S"
+        } else {
+            "Ctrl+S"
+        };
+        assert_eq!(km.shortcut_label(Command::Save), Some(expected));
+        // Both "ctrl" and "cmd" spellings parse to the same platform shortcut
+        assert_eq!(
+            KeyStroke::parse("ctrl+s"),
+            Some(KeyStroke {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                key: "s".into(),
+            })
+        );
+        assert_eq!(KeyStroke::parse("cmd+s"), KeyStroke::parse("ctrl+s"));
+    }
+
+    #[test]
+    fn test_shortcut_labels_use_platform_words() {
+        let label = |spec: &str, macos: bool| KeyStroke::parse(spec).unwrap().display_on(macos);
+        assert_eq!(label("ctrl+alt+s", false), "Ctrl+Alt+S");
+        assert_eq!(label("ctrl+alt+s", true), "Cmd+Option+S");
+        assert_eq!(label("ctrl+alt+enter", true), "Cmd+Option+Return");
+        assert_eq!(label("ctrl+alt+enter", false), "Ctrl+Alt+Enter");
+        assert_eq!(label("alt+f3", true), "Option+F3");
+        assert_eq!(label("ctrl+shift+up", true), "Cmd+Shift+Up");
+        // Tab keeps the physical Ctrl key on macOS
+        assert_eq!(label("ctrl+tab", true), "Ctrl+Tab");
+        assert_eq!(label("ctrl+backspace", true), "Cmd+Delete");
+        assert_eq!(label("ctrl+backspace", false), "Ctrl+Backspace");
     }
 }

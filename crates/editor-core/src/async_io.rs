@@ -800,7 +800,21 @@ pub fn save_rope_streaming(
         (Ok((bytes_written, had_unrepresentable)), Some(tmp_path)) => {
             if let Err(e) = fs::rename(&tmp_path, path) {
                 let _ = fs::remove_file(&tmp_path);
-                return Err(format!("Save rename failed: {e}"));
+                if e.kind() != io::ErrorKind::PermissionDenied {
+                    return Err(format!("Save rename failed: {e}"));
+                }
+                // The file may be writable but not replaceable (a macOS ACL denying delete, or
+                // a sticky directory owned by someone else): write it in place instead.
+                let file = File::create(path).map_err(|e| format!("Save failed: {e}"))?;
+                let (bytes_written, had_unrepresentable) =
+                    stream_rope_into_file(rope, file, enc, eol)
+                        .map_err(|e| format!("Save failed: {e}"))?;
+                let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+                return Ok(SavedFileMeta {
+                    bytes_written,
+                    mtime,
+                    had_unrepresentable,
+                });
             }
             let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
             Ok(SavedFileMeta {
@@ -918,7 +932,127 @@ mod xattrs {
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+/// Extended attributes and ACLs on macOS. Keeps Finder tags, colour labels, quarantine flags,
+/// resource forks and the file's ACL when saving via atomic rename.
+#[cfg(target_os = "macos")]
+mod xattrs {
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    /// Call a size-probing xattr getter: first for the size, then into a buffer of that size.
+    fn read_sized(mut call: impl FnMut(*mut u8, usize) -> isize) -> io::Result<Vec<u8>> {
+        loop {
+            let size = call(std::ptr::null_mut(), 0);
+            if size < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut buf = vec![0u8; size as usize];
+            let got = call(buf.as_mut_ptr(), buf.len());
+            if got >= 0 {
+                buf.truncate(got as usize);
+                return Ok(buf);
+            }
+            let err = io::Error::last_os_error();
+            // ERANGE: the value grew between the two calls, so ask again
+            if err.raw_os_error() != Some(libc::ERANGE) {
+                return Err(err);
+            }
+        }
+    }
+
+    /// Attributes the system manages itself (e.g. `com.apple.provenance`, SIP's
+    /// `com.apple.rootless`) refuse to be set by a normal process. Losing those is expected and
+    /// must not turn an atomic save into an in-place one.
+    fn is_protected(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::EPERM) | Some(libc::EACCES) | Some(libc::ENOTSUP)
+        )
+    }
+
+    /// Copy every extended attribute of `src` that `dst` doesn't already have with that value,
+    /// then the ACL. ACLs are not extended attributes on macOS, so they go through `fcopyfile`.
+    pub fn copy_all(src: &Path, dst: &File) -> io::Result<()> {
+        copy_xattrs(src, dst)?;
+        copy_acl(src, dst)
+    }
+
+    fn copy_xattrs(src: &Path, dst: &File) -> io::Result<()> {
+        let c_src = CString::new(src.as_os_str().as_bytes())?;
+        // SAFETY: `c_src` is NUL-terminated and `buf` has room for `len` bytes
+        let names = match read_sized(|buf, len| unsafe {
+            libc::listxattr(c_src.as_ptr(), buf.cast(), len, 0)
+        }) {
+            Ok(n) => n,
+            Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let fd = dst.as_raw_fd();
+        for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+            let c_name = CString::new(name)?;
+            // SAFETY: as above; `fd` stays open for the borrow of `dst`
+            let value = match read_sized(|buf, len| unsafe {
+                libc::getxattr(c_src.as_ptr(), c_name.as_ptr(), buf.cast(), len, 0, 0)
+            }) {
+                Ok(v) => v,
+                // Attribute vanished or is unreadable (e.g. protected); skip it
+                Err(_) => continue,
+            };
+            let current = read_sized(|buf, len| unsafe {
+                libc::fgetxattr(fd, c_name.as_ptr(), buf.cast(), len, 0, 0)
+            });
+            if current.as_ref().is_ok_and(|v| *v == value) {
+                continue; // e.g. a quarantine flag the new file already got
+            }
+            // SAFETY: `value` is a live buffer of `value.len()` bytes
+            let rc = unsafe {
+                libc::fsetxattr(
+                    fd,
+                    c_name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                    0,
+                )
+            };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if is_protected(&err) {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("{}: {err}", String::from_utf8_lossy(name)),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_acl(src: &Path, dst: &File) -> io::Result<()> {
+        let src_file = File::open(src)?;
+        // SAFETY: both descriptors are open for the duration of the call; a null state is allowed
+        let rc = unsafe {
+            libc::fcopyfile(
+                src_file.as_raw_fd(),
+                dst.as_raw_fd(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_ACL,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// Extended attributes on other Unix systems (BSD, ...) are not carried over.
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
 mod xattrs {
     pub fn copy_all(_src: &std::path::Path, _dst: &std::fs::File) -> std::io::Result<()> {
         Ok(())
@@ -1363,6 +1497,108 @@ impl BackgroundSearchWorker {
 mod tests {
     use super::*;
     use crate::encoding::encode_str;
+
+    /// Saving over a file keeps its extended attributes (Finder tags etc.) and its ACL.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_save_keeps_macos_xattrs_and_acl() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::process::Command;
+
+        let path = tmp("xattr_acl.txt");
+        fs::write(&path, "old").unwrap();
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let name = CString::new("com.subnotepad.test").unwrap();
+        let value = b"tag-value";
+        // SAFETY: valid NUL-terminated strings and a live buffer
+        let rc = unsafe {
+            libc::setxattr(
+                c_path.as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(rc, 0);
+        let acl_ok = Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read"])
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(acl_ok, "could not add a test ACL");
+        let old_ino = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&path).unwrap());
+
+        save_rope_streaming(
+            &Rope::from_str("new"),
+            &path,
+            EncodingId::Utf8,
+            LineEnding::Lf,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        // A new inode means the temp file + rename path ran (an in-place fallback would keep
+        // the attributes trivially and prove nothing)
+        let new_ino = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&path).unwrap());
+        assert_ne!(old_ino, new_ino, "save fell back to writing in place");
+
+        let mut buf = [0u8; 64];
+        // SAFETY: as above, `buf` has room for `buf.len()` bytes
+        let got = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(got, value.len() as isize);
+        assert_eq!(&buf[..value.len()], value);
+        let listing = Command::new("/bin/ls")
+            .arg("-le")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&listing.stdout).contains("everyone allow read"),
+            "ACL lost: {}",
+            String::from_utf8_lossy(&listing.stdout)
+        );
+        let _ = Command::new("/bin/chmod").arg("-N").arg(&path).status();
+        let _ = fs::remove_file(&path);
+    }
+
+    /// A file that may be written but not replaced (ACL denies delete) is saved in place.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_save_falls_back_in_place_when_rename_is_denied() {
+        use std::process::Command;
+
+        let path = tmp("deny_delete.txt");
+        fs::write(&path, "old").unwrap();
+        let acl_ok = Command::new("/bin/chmod")
+            .args(["+a", "everyone deny delete"])
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(acl_ok, "could not add a test ACL");
+
+        let res = save_rope_streaming(
+            &Rope::from_str("new"),
+            &path,
+            EncodingId::Utf8,
+            LineEnding::Lf,
+        );
+        let content = fs::read_to_string(&path);
+        let _ = Command::new("/bin/chmod").arg("-N").arg(&path).status();
+        let _ = fs::remove_file(&path);
+        res.unwrap();
+        assert_eq!(content.unwrap(), "new");
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let mut p = std::env::temp_dir();

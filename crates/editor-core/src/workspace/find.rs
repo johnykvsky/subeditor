@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::async_io::{FindSearchJob, SmartHighlightJob};
 use crate::buffer::TextBuffer;
+use crate::config::Command;
 use crate::search::{self, SearchMatch};
 use crate::selection::Selection;
 
@@ -379,7 +380,12 @@ impl EditorState {
         let count = self.active_doc_mut().apply_edits_atomic(edits, None, None);
         self.find.invalidate();
         self.refresh_find_matches();
-        self.set_status(format!("Replaced {count} occurrences (Ctrl+Z to undo all)"));
+        let undo = self
+            .keymap
+            .shortcut_label(Command::Undo)
+            .unwrap_or("Undo")
+            .to_string();
+        self.set_status(format!("Replaced {count} occurrences ({undo} to undo all)"));
     }
 
     /// Cached Smart Highlighting matches for the active selection. Small buffers are scanned
