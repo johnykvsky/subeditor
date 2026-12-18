@@ -39,6 +39,8 @@ help:
 	@echo "  make install-macos    - Install $(BIN).app into ~/Applications + CLI symlink"
 	@echo "  make icons            - Regenerate PNG icons from the SVG (needs rsvg-convert, magick)"
 	@echo "  make uninstall        - Remove installed binary and .desktop entry"
+	@echo "  make uninstall-desktop - Remove Linux .desktop launcher + icons"
+	@echo "  make uninstall-macos  - Remove ~/Applications/$(BIN).app + CLI symlink"
 	@echo "  make clean            - Remove build artifacts (cargo clean)"
 
 build:
@@ -104,8 +106,11 @@ uninstall-desktop:
 # --- macOS app bundle -------------------------------------------------------
 # Packs the release binary into dist/subnotepad.app with an .icns built from the
 # existing hicolor PNGs plus assets/macos/icon_1024.png. Only runs on macOS (needs iconutil).
+ifneq ($(PLATFORM),Darwin)
+bundle-macos:
+	@echo "bundle-macos requires macOS"; exit 1
+else
 bundle-macos: release
-	@test "$(PLATFORM)" = "Darwin" || { echo "bundle-macos requires macOS"; exit 1; }
 	rm -rf "$(APP_BUNDLE)" "$(ICONSET)"
 	install -d "$(APP_BUNDLE)/Contents/MacOS" "$(APP_BUNDLE)/Contents/Resources" "$(ICONSET)"
 	install -m 755 "target/release/$(BIN)" "$(APP_BUNDLE)/Contents/MacOS/$(BIN)"
@@ -129,6 +134,7 @@ bundle-macos: release
 	fi
 	codesign --verify --strict --verbose=1 "$(APP_BUNDLE)"
 	@echo "Built $(APP_BUNDLE) (signed: $(SIGN_IDENTITY))"
+endif
 
 # Apple checks the Developer ID-signed bundle and returns a ticket; stapling it lets Gatekeeper
 # open the app on other Macs without warnings, even offline.
@@ -163,4 +169,4 @@ icons:
 
 clean:
 	$(CARGO) clean
-	rm -rf dist build/macos
+	rm -rf dist build

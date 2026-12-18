@@ -29,14 +29,14 @@ Thumbs.db
 perf.data*
 flamegraph.svg
 *.profraw
-core
+/core
 
 # Logs & debug output
 *.log
 *.orig
 *.rej
 *.pdb
-core.*
+core.[0-9]*
 
 # Secrets & local environment
 .env
