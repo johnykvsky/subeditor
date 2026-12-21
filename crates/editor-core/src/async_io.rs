@@ -6,7 +6,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use chardetng::EncodingDetector;
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::CoderResult;
 use ropey::{Rope, RopeBuilder};
 
@@ -306,9 +306,9 @@ where
         StreamDecodeAttempt::FallbackFromUtf8 { bad_chunk } => {
             // An auto-detected UTF-8 file had pure ASCII in the first 256 KB and legacy bytes later.
             // Guess the legacy encoding via `chardetng` and re-stream cleanly from byte 0.
-            let mut detector = EncodingDetector::new();
+            let mut detector = EncodingDetector::new(Iso2022JpDetection::Allow);
             detector.feed(&bad_chunk, true);
-            let guessed = detector.guess(None, false);
+            let guessed = detector.guess(None, Utf8Detection::Deny);
             let retry_enc = EncodingId::ALL
                 .iter()
                 .copied()

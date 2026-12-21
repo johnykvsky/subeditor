@@ -18,7 +18,7 @@ SIGN_IDENTITY ?= -
 # Keychain profile created once with: xcrun notarytool store-credentials <name> ...
 NOTARY_PROFILE ?=
 
-.PHONY: all build release run run-release test check fmt clippy install install-desktop uninstall uninstall-desktop bundle-macos notarize-macos install-macos uninstall-macos icons clean help
+.PHONY: all build release run run-release test check fmt clippy install install-desktop uninstall uninstall-desktop bundle-macos notarize-macos install-macos uninstall-macos icons packages clean help
 
 all: build
 
@@ -41,6 +41,7 @@ help:
 	@echo "  make uninstall        - Remove installed binary and .desktop entry"
 	@echo "  make uninstall-desktop - Remove Linux .desktop launcher + icons"
 	@echo "  make uninstall-macos  - Remove ~/Applications/$(BIN).app + CLI symlink"
+	@echo "  make packages         - List newer versions of dependencies (changes nothing)"
 	@echo "  make clean            - Remove build artifacts (cargo clean)"
 
 build:
@@ -166,6 +167,10 @@ icons:
 	magick assets/icons/hicolor/64x64/apps/subnotepad.png -depth 8 rgba:crates/editor-app/src/icon-64.rgba
 	@# macOS Retina 512@2x icon; kept out of hicolor so Linux installs stay unchanged
 	rsvg-convert -w 1024 -h 1024 $(ICON_SVG) -o assets/macos/icon_1024.png
+
+# Read-only: reports newer crate versions, leaves Cargo.toml and Cargo.lock untouched.
+packages:
+	CARGO="$(CARGO)" sh scripts/packages.sh .
 
 clean:
 	$(CARGO) clean

@@ -216,7 +216,9 @@ struct ShapeCache {
 }
 
 impl ShapeCache {
-    fn get_or_shape(&mut self, key: ShapeKey, shape: impl FnOnce() -> Buffer) -> &Buffer {
+    /// Mutable because `Buffer::draw` takes `&mut self` (it re-shapes first if anything changed;
+    /// for a cached, already shaped buffer that is a no-op).
+    fn get_or_shape(&mut self, key: ShapeKey, shape: impl FnOnce() -> Buffer) -> &mut Buffer {
         if !self.current.contains_key(&key) {
             if self.current.len() >= SHAPE_CACHE_GENERATION {
                 self.previous = std::mem::take(&mut self.current);
@@ -224,7 +226,7 @@ impl ShapeCache {
             let buf = self.previous.remove(&key).unwrap_or_else(shape);
             return self.current.entry(key).or_insert(buf);
         }
-        &self.current[&key]
+        self.current.get_mut(&key).expect("key checked above")
     }
 }
 
@@ -242,8 +244,10 @@ pub struct TextEngine {
 
 impl TextEngine {
     pub fn new() -> Self {
+        let mut font_system = FontSystem::new();
+        pin_generic_families(font_system.db_mut());
         let mut engine = Self {
-            font_system: FontSystem::new(),
+            font_system,
             swash_cache: SwashCache::new(),
             cached_font_family: String::new(),
             cached_font_size: 0.0,
@@ -266,13 +270,8 @@ impl TextEngine {
         let mut buf = Buffer::new(&mut self.font_system, metrics);
         let family = family_from_str(font_family);
         let attrs = Attrs::new().family(family);
-        buf.set_wrap(&mut self.font_system, Wrap::None);
-        buf.set_text(
-            &mut self.font_system,
-            "MMMMMMMMMM",
-            attrs,
-            Shaping::Advanced,
-        );
+        buf.set_wrap(Wrap::None);
+        buf.set_text("MMMMMMMMMM", &attrs, Shaping::Advanced, None);
         buf.shape_until_scroll(&mut self.font_system, false);
 
         let mut width = font_size * 0.6;
@@ -339,7 +338,7 @@ impl TextEngine {
         let font_system = &mut self.font_system;
         let buf = self.shaped.get_or_shape(key, || {
             let mut buf = Buffer::new(font_system, Metrics::new(font_size, line_h));
-            buf.set_wrap(font_system, Wrap::None);
+            buf.set_wrap(Wrap::None);
             let mut attrs = Attrs::new().family(if monospace {
                 Family::Monospace
             } else {
@@ -348,7 +347,7 @@ impl TextEngine {
             if bold {
                 attrs = attrs.weight(Weight::BOLD);
             }
-            buf.set_text(font_system, text, attrs, Shaping::Advanced);
+            buf.set_text(text, &attrs, Shaping::Advanced, None);
             buf.shape_until_scroll(font_system, false);
             buf
         });
@@ -400,7 +399,7 @@ impl TextEngine {
         let font_system = &mut self.font_system;
         let buf = self.shaped.get_or_shape(key, || {
             let mut buf = Buffer::new(font_system, Metrics::new(font_size, line_height_px));
-            buf.set_wrap(font_system, Wrap::None);
+            buf.set_wrap(Wrap::None);
             let base = Attrs::new()
                 .family(family_from_str(font_family))
                 .color(Color::rgba(
@@ -411,7 +410,7 @@ impl TextEngine {
                 ));
 
             if spans.is_empty() {
-                buf.set_text(font_system, text, base, Shaping::Advanced);
+                buf.set_text(text, &base, Shaping::Advanced, None);
             } else {
                 let mut rich: Vec<(&str, Attrs)> = Vec::with_capacity(spans.len() + 2);
                 let mut cursor = 0usize;
@@ -419,10 +418,12 @@ impl TextEngine {
                     let s = sp.start_byte.min(text.len());
                     let e = sp.end_byte.min(text.len());
                     if s > cursor && text.is_char_boundary(cursor) && text.is_char_boundary(s) {
-                        rich.push((&text[cursor..s], base));
+                        rich.push((&text[cursor..s], base.clone()));
                     }
                     if e > s && text.is_char_boundary(s) && text.is_char_boundary(e) {
-                        let mut a = base.color(Color::rgba(sp.fg.r, sp.fg.g, sp.fg.b, sp.fg.a));
+                        let mut a = base
+                            .clone()
+                            .color(Color::rgba(sp.fg.r, sp.fg.g, sp.fg.b, sp.fg.a));
                         if sp.bold && has_bold {
                             a = a.weight(Weight::BOLD);
                         }
@@ -434,9 +435,9 @@ impl TextEngine {
                     }
                 }
                 if cursor < text.len() && text.is_char_boundary(cursor) {
-                    rich.push((&text[cursor..], base));
+                    rich.push((&text[cursor..], base.clone()));
                 }
-                buf.set_rich_text(font_system, rich, base, Shaping::Advanced);
+                buf.set_rich_text(rich, &base, Shaping::Advanced, None);
             }
             buf.shape_until_scroll(font_system, false);
             buf
@@ -461,4 +462,99 @@ fn family_from_str(name: &str) -> Family<'_> {
         "serif" => Family::Serif,
         _ => Family::Name(name),
     }
+}
+
+/// Point the generic families (`monospace`, `sans-serif`, `serif`) at installed fonts.
+///
+/// cosmic-text hardcodes them (0.19: Noto Sans Mono, Open Sans, DejaVu Serif) whether or not those
+/// fonts exist. When one is missing it falls back to some other font, and for monospace that
+/// fallback ignores the style: with Noto Sans Mono absent, plain `monospace` came out as
+/// "Liberation Mono Italic". So: the desktop's choice from fontconfig where there is one, else the
+/// first installed font from a per-platform list. Monospace only accepts a family with an upright
+/// face, so the editor text can never end up italic.
+fn pin_generic_families(db: &mut cosmic_text::fontdb::Database) {
+    use cosmic_text::fontdb::Style as DbStyle;
+
+    let installed = |db: &cosmic_text::fontdb::Database, family: &str, need_mono: bool| {
+        db.faces().any(|f| {
+            f.style == DbStyle::Normal
+                && (!need_mono || f.monospaced)
+                && f.families
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case(family))
+        })
+    };
+    let pick = |db: &cosmic_text::fontdb::Database, generic: &str, list: &[&str], mono: bool| {
+        system_font_for(generic)
+            .into_iter()
+            .chain(list.iter().map(|s| s.to_string()))
+            .find(|family| installed(db, family, mono))
+    };
+
+    if let Some(f) = pick(db, "monospace", MONOSPACE_FONTS, true).or_else(|| {
+        // Last resort: any upright monospaced face at all
+        db.faces()
+            .find(|f| f.monospaced && f.style == DbStyle::Normal)
+            .and_then(|f| f.families.first().map(|(n, _)| n.clone()))
+    }) {
+        db.set_monospace_family(f);
+    }
+    if let Some(f) = pick(db, "sans-serif", SANS_SERIF_FONTS, false) {
+        db.set_sans_serif_family(f);
+    }
+    if let Some(f) = pick(db, "serif", SERIF_FONTS, false) {
+        db.set_serif_family(f);
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MONOSPACE_FONTS: &[&str] = &["Menlo", "SF Mono", "Monaco", "Courier New"];
+#[cfg(target_os = "macos")]
+const SANS_SERIF_FONTS: &[&str] = &["Helvetica Neue", "Helvetica", "Arial"];
+#[cfg(target_os = "macos")]
+const SERIF_FONTS: &[&str] = &["Times New Roman", "Times", "Georgia"];
+
+#[cfg(target_os = "windows")]
+const MONOSPACE_FONTS: &[&str] = &["Cascadia Mono", "Consolas", "Courier New"];
+#[cfg(target_os = "windows")]
+const SANS_SERIF_FONTS: &[&str] = &["Segoe UI", "Arial"];
+#[cfg(target_os = "windows")]
+const SERIF_FONTS: &[&str] = &["Times New Roman", "Georgia"];
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const MONOSPACE_FONTS: &[&str] = &[
+    "DejaVu Sans Mono",
+    "Noto Sans Mono",
+    "Liberation Mono",
+    "Ubuntu Mono",
+    "Fira Mono",
+];
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const SANS_SERIF_FONTS: &[&str] = &[
+    "DejaVu Sans",
+    "Noto Sans",
+    "Cantarell",
+    "Ubuntu",
+    "Open Sans",
+    "Liberation Sans",
+];
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const SERIF_FONTS: &[&str] = &["DejaVu Serif", "Noto Serif", "Liberation Serif"];
+
+/// The desktop's font for a generic family, as fontconfig resolves it (honoring the user's
+/// fonts.conf). `None` where fontconfig isn't available.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn system_font_for(generic: &str) -> Option<String> {
+    let out = std::process::Command::new("fc-match")
+        .args(["-f", "%{family[0]}", generic])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let family = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !family.is_empty()).then_some(family)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn system_font_for(_generic: &str) -> Option<String> {
+    None
 }

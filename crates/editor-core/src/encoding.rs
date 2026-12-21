@@ -1,4 +1,4 @@
-use chardetng::EncodingDetector;
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::Encoding;
 use serde::{Deserialize, Serialize};
 
@@ -456,10 +456,10 @@ pub fn detect_encoding(bytes: &[u8], fallback: EncodingId) -> EncodingId {
     }
 
     // 4. Statistical detection via `chardetng`
-    let mut detector = EncodingDetector::new();
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Allow);
     let detect_slice = &bytes[..bytes.len().min(65536)];
     detector.feed(detect_slice, true);
-    let guessed = detector.guess(None, false);
+    let guessed = detector.guess(None, Utf8Detection::Deny);
     if guessed == encoding_rs::UTF_8 {
         return fallback;
     }
