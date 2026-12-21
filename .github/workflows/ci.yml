@@ -16,7 +16,7 @@ jobs:
     name: Format, clippy and tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         run: |
@@ -45,7 +45,7 @@ jobs:
     name: macOS build, clippy and tests
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Formatting is checked once in the Linux job (rustfmt covers the macOS-only code too)
       - name: Install Rust
@@ -65,7 +65,7 @@ jobs:
     name: Performance budgets
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         run: |
