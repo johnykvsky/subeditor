@@ -2158,18 +2158,18 @@ mod tests {
 
     #[test]
     fn test_window_title_includes_lowercase_name_and_version() {
-        assert_eq!(APP_TITLE, "subnotepad 0.0.5");
+        assert_eq!(APP_TITLE, "subnotepad 0.0.6");
         let settings = Settings::default();
         let mut doc = Document::new_untitled(1, &settings, "base16-ocean.dark");
-        assert_eq!(format_window_title(&doc), "Untitled — subnotepad 0.0.5");
+        assert_eq!(format_window_title(&doc), "Untitled — subnotepad 0.0.6");
 
         doc.insert_text("x", None);
-        assert_eq!(format_window_title(&doc), "● Untitled — subnotepad 0.0.5");
+        assert_eq!(format_window_title(&doc), "● Untitled — subnotepad 0.0.6");
 
         doc.file_path = Some(PathBuf::from("/tmp/notes.txt"));
         assert_eq!(
             format_window_title(&doc),
-            "● /tmp/notes.txt — subnotepad 0.0.5"
+            "● /tmp/notes.txt — subnotepad 0.0.6"
         );
     }
 
