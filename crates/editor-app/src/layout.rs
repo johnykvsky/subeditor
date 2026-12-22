@@ -1,3 +1,4 @@
+pub use editor_core::cells::visual_col_to_char_col;
 use editor_core::cells::{end_vcol, Cells};
 use editor_core::wrap::WrapIndex;
 use editor_core::{Document, EditorState};
@@ -81,7 +82,8 @@ pub struct UiLayout {
     pub palette_items: Vec<(usize, Rect)>,
 
     pub confirm_box: Rect,
-    pub confirm_buttons: [Rect; 3],
+    /// In the order of `ConfirmCloseState::buttons`.
+    pub confirm_buttons: Vec<Rect>,
 
     pub total_visual_rows: usize,
     pub wrap_cols: usize,
@@ -468,7 +470,7 @@ impl UiLayout {
         }
 
         // Compute Unsaved Changes confirmation modal geometry
-        if state.confirm_close.is_some() {
+        if let Some(ref dlg) = state.confirm_close {
             let cw = l.px(450.0).min(width - l.px(32.0)).max(l.px(280.0));
             let ch = l.px(134.0);
             let cx = (width - cw) / 2;
@@ -478,14 +480,13 @@ impl UiLayout {
             let btn_h = l.px(30.0);
             let by = cy + ch - btn_h - l.px(14.0);
             let gap = l.px(8.0);
-            let w_cancel = l.px(82.0);
-            let w_dont = l.px(104.0);
-            let w_save = l.px(82.0);
-            let right_edge = cx + cw - l.px(16.0);
-            let r_cancel = Rect::new(right_edge - w_cancel, by, w_cancel, btn_h);
-            let r_dont = Rect::new(r_cancel.x - gap - w_dont, by, w_dont, btn_h);
-            let r_save = Rect::new(r_dont.x - gap - w_save, by, w_save, btn_h);
-            l.confirm_buttons = [r_save, r_dont, r_cancel];
+            let mut right = cx + cw - l.px(16.0);
+            for (label, _) in dlg.buttons().iter().rev() {
+                let w = l.px((label.len() as f32 * 7.0 + 34.0).max(82.0));
+                l.confirm_buttons.push(Rect::new(right - w, by, w, btn_h));
+                right -= w + gap;
+            }
+            l.confirm_buttons.reverse();
         }
 
         // Scrollbar thumb geometry
@@ -602,18 +603,6 @@ impl UiLayout {
             doc.scroll_x = 0.0;
         }
     }
-}
-
-/// Char column in `line` closest to screen column `target_vcol`.
-pub fn visual_col_to_char_col(line: &str, target_vcol: usize, tab_size: usize) -> usize {
-    let mut end = 0;
-    for c in Cells::new(line, 0, tab_size) {
-        if c.vcol + c.width / 2 >= target_vcol {
-            return c.char_start;
-        }
-        end = c.char_start + c.char_len;
-    }
-    end
 }
 
 /// The wrap index of `doc`, up to date for `wrap_cols`.

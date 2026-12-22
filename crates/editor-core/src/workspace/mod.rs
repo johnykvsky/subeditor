@@ -402,13 +402,72 @@ pub enum CloseContinuation {
     QuitEditor,
 }
 
+/// What the unsaved-changes prompt is about to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmAction {
+    /// Close the tab, then carry on with the continuation.
+    Close(CloseContinuation),
+    /// Read the file again in this encoding, dropping the unsaved changes.
+    ReopenWithEncoding(EncodingId),
+}
+
+/// The unsaved-changes prompt.
 #[derive(Debug, Clone)]
 pub struct ConfirmCloseState {
     pub tab_idx: usize,
     pub doc_title: String,
-    /// Focused button index: 0 = Save, 1 = Don't Save, 2 = Cancel
+    /// Index of the focused button in `buttons()`.
     pub selected_btn: usize,
-    pub continuation: CloseContinuation,
+    pub action: ConfirmAction,
+}
+
+impl ConfirmCloseState {
+    /// Labels and choices, from left to right.
+    pub fn buttons(&self) -> &'static [(&'static str, ConfirmChoice)] {
+        match self.action {
+            ConfirmAction::Close(_) => &[
+                ("Save", ConfirmChoice::Save),
+                ("Don't Save", ConfirmChoice::DontSave),
+                ("Cancel", ConfirmChoice::Cancel),
+            ],
+            ConfirmAction::ReopenWithEncoding(_) => &[
+                ("Discard & Reopen", ConfirmChoice::DontSave),
+                ("Cancel", ConfirmChoice::Cancel),
+            ],
+        }
+    }
+
+    /// The question and the line below it.
+    pub fn message(&self) -> (String, &'static str) {
+        match self.action {
+            ConfirmAction::Close(_) => (
+                format!("Save changes to \"{}\" before closing?", self.doc_title),
+                "Your changes will be lost if you don't save them.",
+            ),
+            ConfirmAction::ReopenWithEncoding(enc) => (
+                format!("Reopen \"{}\" as {}?", self.doc_title, enc.short_name()),
+                "Your unsaved changes will be lost.",
+            ),
+        }
+    }
+
+    /// The choice a typed letter stands for.
+    pub fn choice_for_key(&self, key: &str) -> Option<ConfirmChoice> {
+        let key = key.to_ascii_lowercase();
+        match (&self.action, key.as_str()) {
+            (ConfirmAction::Close(_), "s" | "y") => Some(ConfirmChoice::Save),
+            (ConfirmAction::Close(_), "d" | "n") => Some(ConfirmChoice::DontSave),
+            (ConfirmAction::ReopenWithEncoding(_), "d" | "y") => Some(ConfirmChoice::DontSave),
+            (ConfirmAction::ReopenWithEncoding(_), "n") => Some(ConfirmChoice::Cancel),
+            _ => None,
+        }
+    }
+
+    /// Focus the next button, or the previous one.
+    pub fn focus_next(&mut self, back: bool) {
+        let n = self.buttons().len();
+        self.selected_btn = (self.selected_btn + if back { n - 1 } else { 1 }) % n;
+    }
 }
 
 /// Actions the GUI shell must fulfill (OS file dialogs, clipboard, file manager, quit).

@@ -9,7 +9,10 @@ use crate::config::{user_keymap_path, user_settings_path, Settings};
 use crate::document::{Document, LoadingState, SaveError, SaveTarget, SaveTicket};
 use crate::encoding::EncodingId;
 
-use super::{CloseContinuation, EditorState, UiRequest, ASYNC_LOAD_MIN_BYTES};
+use super::{
+    CloseContinuation, ConfirmAction, ConfirmCloseState, EditorState, UiRequest,
+    ASYNC_LOAD_MIN_BYTES,
+};
 
 impl EditorState {
     /// The user picked `path` in the Save As dialog for the active tab.
@@ -286,8 +289,28 @@ impl EditorState {
         self.documents[idx].reload_from_disk(settings)
     }
 
-    /// Reopen the active tab with a specific encoding (background when large).
+    /// Reopen the active tab with a specific encoding. Asks first when that would lose changes.
     pub fn reopen_active_with_encoding(&mut self, enc: EncodingId) {
+        let doc = self.active_doc();
+        if doc.file_path.is_some() && doc.is_dirty() {
+            let mut dialog = ConfirmCloseState {
+                tab_idx: self.active_tab,
+                doc_title: doc.display_title(),
+                selected_btn: 0,
+                action: ConfirmAction::ReopenWithEncoding(enc),
+            };
+            // Enter has just picked the encoding: pressing it again must not discard anything
+            dialog.selected_btn = dialog.buttons().len() - 1;
+            self.palette.visible = false;
+            self.confirm_close = Some(dialog);
+            return;
+        }
+        self.reopen_discarding_changes(enc);
+    }
+
+    /// Reopen the active tab with a specific encoding (background when large).
+    pub(super) fn reopen_discarding_changes(&mut self, enc: EncodingId) {
+        self.find.invalidate();
         let idx = self.active_tab;
         if let Some(path) = self.documents[idx].file_path.clone() {
             if self.should_load_async(&path) {

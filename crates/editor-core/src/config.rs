@@ -732,33 +732,56 @@ impl Keymap {
         km
     }
 
-    pub fn bind(&mut self, keys: &[&str], cmd: Command) {
+    /// Bind one key or a two-key chord. `false` when `keys` isn't a valid shortcut.
+    pub fn bind(&mut self, keys: &[&str], cmd: Command) -> bool {
         if keys.len() == 1 {
             if let Some(ks) = KeyStroke::parse(keys[0]) {
                 self.display_by_cmd
                     .entry(cmd)
                     .or_insert_with(|| ks.display());
                 self.single.insert(ks, cmd);
+                return true;
             }
         } else if keys.len() == 2 {
             if let (Some(k1), Some(k2)) = (KeyStroke::parse(keys[0]), KeyStroke::parse(keys[1])) {
                 let disp = format!("{}, {}", k1.display(), k2.display());
                 self.display_by_cmd.entry(cmd).or_insert(disp);
                 self.chords.insert((k1, k2), cmd);
+                return true;
             }
         }
+        false
     }
 
+    /// The defaults plus the user's keymap.json. Invalid entries are skipped and reported.
     pub fn load_with_user_overrides() -> (Self, Option<String>) {
         let mut km = Self::with_defaults();
         let path = user_keymap_path();
         if let Ok(raw) = fs::read_to_string(&path) {
             let stripped = StripComments::new(raw.as_bytes());
-            match serde_json::from_reader::<_, Vec<KeymapEntryJson>>(stripped) {
+            match serde_json::from_reader::<_, Vec<serde_json::Value>>(stripped) {
                 Ok(entries) => {
-                    for entry in entries {
-                        let refs: Vec<&str> = entry.keys.iter().map(|s| s.as_str()).collect();
-                        km.bind(&refs, entry.command);
+                    let mut problems = Vec::new();
+                    for (i, entry) in entries.into_iter().enumerate() {
+                        let problem = match serde_json::from_value::<KeymapEntryJson>(entry) {
+                            Ok(e) => {
+                                let refs: Vec<&str> = e.keys.iter().map(|s| s.as_str()).collect();
+                                if km.bind(&refs, e.command) {
+                                    continue;
+                                }
+                                format!("invalid keys {:?}", e.keys)
+                            }
+                            Err(e) => {
+                                // Without serde's list of every valid command
+                                let e = e.to_string();
+                                e.split(", expected").next().unwrap_or(&e).to_string()
+                            }
+                        };
+                        problems.push(format!("entry {}: {problem}", i + 1));
+                    }
+                    if !problems.is_empty() {
+                        let msg = format!("keymap.json: skipped {}", problems.join("; "));
+                        return (km, Some(msg));
                     }
                 }
                 Err(e) => {
@@ -793,15 +816,23 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
         return Some((0, Vec::new()));
     }
     let c_chars: Vec<char> = candidate.chars().collect();
-    let c_lower: Vec<char> = c_chars.iter().flat_map(|c| c.to_lowercase()).collect();
+    // Lowercasing can turn one char into several (`İ`), so keep the original position with each
+    let c_lower = c_chars
+        .iter()
+        .enumerate()
+        .flat_map(|(ci, c)| c.to_lowercase().map(move |l| (ci, l)));
 
     let mut indices = Vec::with_capacity(q_chars.len());
     let mut qi = 0usize;
     let mut score = 0i32;
     let mut last_match: Option<usize> = None;
 
-    for (ci, &ch) in c_lower.iter().enumerate() {
+    for (ci, ch) in c_lower {
         if qi < q_chars.len() && ch == q_chars[qi] {
+            if last_match == Some(ci) {
+                qi += 1; // the rest of the same char
+                continue;
+            }
             indices.push(ci);
             score += 10;
             if ci == 0 {
@@ -875,6 +906,9 @@ mod tests {
         assert!(m1.0 > 0);
         assert!(m2.0 > 0);
         assert!(fuzzy_match("zzz", "File: Save").is_none());
+        // `İ` becomes two chars in lowercase; positions still count the original ones
+        assert_eq!(fuzzy_match("l", "İstanbul").unwrap().1, [7]);
+        assert_eq!(fuzzy_match("İs", "İstanbul").unwrap().1, [0, 1]);
     }
 
     #[test]

@@ -8,7 +8,8 @@ use crate::document::{Document, SaveTarget};
 use crate::encoding::{decode_bytes, detect_encoding, LineEnding};
 
 use super::{
-    CloseContinuation, ConfirmChoice, ConfirmCloseState, EditorState, IpcOpenRequest, UiRequest,
+    CloseContinuation, ConfirmAction, ConfirmChoice, ConfirmCloseState, EditorState,
+    IpcOpenRequest, UiRequest,
 };
 
 impl EditorState {
@@ -102,7 +103,7 @@ impl EditorState {
             tab_idx: idx,
             doc_title: self.documents[idx].display_title(),
             selected_btn: 0,
-            continuation,
+            action: ConfirmAction::Close(continuation),
         });
     }
 
@@ -154,18 +155,23 @@ impl EditorState {
     }
 
     /// Open a CLI/IPC file path (creating an unsaved buffer targeting `path` if it doesn't exist yet)
-    /// and jump to optional `line` / `col`.
-    pub fn open_cli_target(&mut self, path: PathBuf, line: Option<usize>, col: Option<usize>) {
+    /// and jump to optional `line` / `col`. Returns whether its tab is now the active one; `false`
+    /// means the file couldn't be opened.
+    pub fn open_cli_target(
+        &mut self,
+        path: PathBuf,
+        line: Option<usize>,
+        col: Option<usize>,
+    ) -> bool {
         if path.exists() {
             let canonical = path.canonicalize().unwrap_or(path);
             self.open_file(canonical.clone());
             // Only jump if the file actually opened (a failed open leaves another tab active)
-            if let Some(l) = line {
-                if self.active_doc().file_path.as_ref() == Some(&canonical) {
-                    self.active_doc_mut().go_to_line_col(l, col);
-                }
+            let opened = self.active_doc().file_path.as_ref() == Some(&canonical);
+            if let (true, Some(l)) = (opened, line) {
+                self.active_doc_mut().go_to_line_col(l, col);
             }
-            return;
+            return opened;
         }
 
         if let Some(idx) = self
@@ -177,7 +183,7 @@ impl EditorState {
             if let Some(l) = line {
                 self.active_doc_mut().go_to_line_col(l, col);
             }
-            return;
+            return true;
         }
 
         let id = self.next_doc_id;
@@ -189,6 +195,7 @@ impl EditorState {
             doc.set_syntax(detected, &self.theme.syntax_theme_name);
         }
         self.insert_document(doc);
+        true
     }
 
     /// Open raw bytes piped from `stdin` (`cmd | subnotepad -`) into an untitled scratch tab.
@@ -232,22 +239,21 @@ impl EditorState {
         req: IpcOpenRequest,
         wait_token: Option<Arc<dyn Send + Sync>>,
     ) {
-        let mut opened_any = false;
+        let nothing_requested = req.files.is_empty() && req.stdin_bytes.is_none();
         for (path, line, col) in req.files {
-            self.open_cli_target(path, line, col);
-            if let Some(ref tok) = wait_token {
+            // Never wait on whatever tab happens to be active when the file didn't open
+            let opened = self.open_cli_target(path, line, col);
+            if let (true, Some(tok)) = (opened, &wait_token) {
                 self.active_doc_mut().wait_tokens.push(tok.clone());
             }
-            opened_any = true;
         }
         if let Some(ref bytes) = req.stdin_bytes {
             self.open_stdin_bytes(bytes);
             if let Some(ref tok) = wait_token {
                 self.active_doc_mut().wait_tokens.push(tok.clone());
             }
-            opened_any = true;
         }
-        if !opened_any {
+        if nothing_requested {
             if let Some(tok) = wait_token {
                 self.active_doc_mut().wait_tokens.push(tok);
             }
@@ -491,17 +497,27 @@ impl EditorState {
         if idx >= self.documents.len() {
             return UiRequest::None;
         }
+        let continuation = match dialog.action {
+            ConfirmAction::Close(c) => c,
+            ConfirmAction::ReopenWithEncoding(enc) => {
+                if choice == ConfirmChoice::DontSave {
+                    self.select_tab(idx);
+                    self.reopen_discarding_changes(enc);
+                }
+                return UiRequest::None;
+            }
+        };
 
         match choice {
             ConfirmChoice::Cancel => UiRequest::None,
             ConfirmChoice::DontSave => {
                 self.force_close_tab(idx);
-                self.continue_after_confirmed_close(dialog.continuation)
+                self.continue_after_confirmed_close(continuation)
             }
             ConfirmChoice::Save => {
                 // The tab closes (and the close/quit continues) once the save has succeeded
                 self.select_tab(idx);
-                self.save_doc(idx, SaveTarget::Current, Some(dialog.continuation))
+                self.save_doc(idx, SaveTarget::Current, Some(continuation))
             }
         }
     }

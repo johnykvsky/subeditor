@@ -412,6 +412,16 @@ fn set_aside_session(reason: &str) -> RestoredSession {
     }
 }
 
+/// Move a backup that can't be read out of the Hot Exit directory, where it would be deleted once
+/// no session refers to it. Returns its new place, or `None` if it couldn't be moved.
+fn set_aside_snapshot(snapshot: &Path) -> Option<PathBuf> {
+    let dir = config_dir().join("recovery");
+    create_private_dir(&dir).ok()?;
+    let place = dir.join(snapshot.file_name()?);
+    fs::rename(snapshot, &place).ok()?;
+    Some(place)
+}
+
 /// Restore saved session tabs & recent files on startup. With `defer_large`, tabs for files of
 /// at least `ASYNC_LOAD_MIN_BYTES` come back as empty placeholders listed in `deferred_loads`,
 /// so startup never waits on reading them.
@@ -452,8 +462,20 @@ pub fn load_session(
         let snapshot = tab.hot_exit_file.as_ref().and_then(|snap| {
             fs::read_to_string(snap)
                 .map_err(|e| {
-                    restored.keep_unknown_snapshots = true;
-                    restored.warning = Some(format!("Could not restore unsaved text: {snap}: {e}"));
+                    if e.kind() == io::ErrorKind::NotFound {
+                        restored.warning = Some(format!("Unsaved text is missing: {snap}"));
+                        return;
+                    }
+                    let place = set_aside_snapshot(Path::new(snap)).unwrap_or_else(|| {
+                        restored.keep_unknown_snapshots = true;
+                        PathBuf::from(snap)
+                    });
+                    let warning = format!(
+                        "Could not restore unsaved text ({e}). Its backup is {}",
+                        place.display()
+                    );
+                    eprintln!("subnotepad: {warning}");
+                    restored.warning = Some(warning);
                 })
                 .ok()
         });

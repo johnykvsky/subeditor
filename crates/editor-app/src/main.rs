@@ -234,6 +234,9 @@ impl EditorApp {
             state.attach_wait_token_to_active(tok);
         }
 
+        // With nothing to wait for (the file couldn't be opened), stay open to show the error
+        let exit_when_waited_closed = cold_wait && state.has_any_waited_tabs();
+
         let ipc_guard = primary_lock.map(|lock| {
             let ipc_proxy = proxy.clone();
             ipc::start_ipc_server(lock, move |req, wait_tok| {
@@ -288,7 +291,7 @@ impl EditorApp {
             last_drag_scroll: Instant::now(),
             shown_tab: None,
             clipboard: Clipboard::new().ok(),
-            exit_when_waited_closed: cold_wait,
+            exit_when_waited_closed,
             _ipc_guard: ipc_guard,
             _watcher: watcher,
         }
@@ -533,7 +536,7 @@ impl EditorApp {
         }
     }
 
-    /// Unsaved-changes prompt: arrows/Tab move between buttons, Enter/Space or S/Y/D/N choose.
+    /// Unsaved-changes prompt: arrows/Tab move between buttons, Enter/Space or a letter choose.
     fn handle_confirm_key(
         &mut self,
         logical_key: &Key,
@@ -546,41 +549,22 @@ impl EditorApp {
             Key::Named(NamedKey::Escape) => choice = Some(ConfirmChoice::Cancel),
             Key::Named(NamedKey::ArrowLeft) => {
                 if let Some(ref mut dlg) = self.state.confirm_close {
-                    dlg.selected_btn = if dlg.selected_btn == 0 {
-                        2
-                    } else {
-                        dlg.selected_btn - 1
-                    };
+                    dlg.focus_next(true);
                 }
             }
-            Key::Named(NamedKey::ArrowRight) | Key::Named(NamedKey::Tab) => {
+            Key::Named(key @ (NamedKey::ArrowRight | NamedKey::Tab)) => {
                 if let Some(ref mut dlg) = self.state.confirm_close {
-                    dlg.selected_btn = if shift && matches!(logical_key, Key::Named(NamedKey::Tab))
-                    {
-                        if dlg.selected_btn == 0 {
-                            2
-                        } else {
-                            dlg.selected_btn - 1
-                        }
-                    } else {
-                        (dlg.selected_btn + 1) % 3
-                    };
+                    dlg.focus_next(shift && *key == NamedKey::Tab);
                 }
             }
             Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
                 if let Some(ref dlg) = self.state.confirm_close {
-                    choice = Some(match dlg.selected_btn {
-                        0 => ConfirmChoice::Save,
-                        1 => ConfirmChoice::DontSave,
-                        _ => ConfirmChoice::Cancel,
-                    });
+                    choice = dlg.buttons().get(dlg.selected_btn).map(|&(_, c)| c);
                 }
             }
             Key::Character(c) if !ctrl && !alt => {
-                if c.eq_ignore_ascii_case("s") || c.eq_ignore_ascii_case("y") {
-                    choice = Some(ConfirmChoice::Save);
-                } else if c.eq_ignore_ascii_case("d") || c.eq_ignore_ascii_case("n") {
-                    choice = Some(ConfirmChoice::DontSave);
+                if let Some(ref dlg) = self.state.confirm_close {
+                    choice = dlg.choice_for_key(c);
                 }
             }
             _ => {}
@@ -1025,18 +1009,14 @@ impl EditorApp {
             y: my,
             ..
         } = click;
-        if self.state.confirm_close.is_none() {
+        let Some(ref dlg) = self.state.confirm_close else {
             return false;
-        }
+        };
+        let buttons = dlg.buttons();
         if button == MouseButton::Left {
-            let choices = [
-                ConfirmChoice::Save,
-                ConfirmChoice::DontSave,
-                ConfirmChoice::Cancel,
-            ];
-            for (i, &rect) in self.layout.confirm_buttons.iter().enumerate() {
+            for (&rect, &(_, choice)) in self.layout.confirm_buttons.iter().zip(buttons) {
                 if rect.contains(mx, my) {
-                    let req = self.state.resolve_confirm_close(choices[i]);
+                    let req = self.state.resolve_confirm_close(choice);
                     self.handle_ui_request(req, event_loop);
                     self.update_title();
                     self.check_auto_exit_after_wait(event_loop);

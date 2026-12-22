@@ -24,6 +24,6 @@ pub use search::{SearchMatch, SearchOptions};
 pub use selection::{Selection, SelectionSet};
 pub use syntax::{HighlightSpan, Rgba, SyntaxManager, SyntaxPalette, UiTheme};
 pub use workspace::{
-    CloseContinuation, ConfirmChoice, ConfirmCloseState, EditorState, FindFocus, FindPanelState,
-    IpcOpenRequest, MiniInput, PaletteItem, PaletteMode, PaletteState, UiRequest,
+    CloseContinuation, ConfirmAction, ConfirmChoice, ConfirmCloseState, EditorState, FindFocus,
+    FindPanelState, IpcOpenRequest, MiniInput, PaletteItem, PaletteMode, PaletteState, UiRequest,
 };

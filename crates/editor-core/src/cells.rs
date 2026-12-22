@@ -80,6 +80,18 @@ pub fn end_vcol(text: &str, vcol: usize, tab_size: usize) -> usize {
         .map_or(vcol, |c| c.vcol + c.width)
 }
 
+/// Char column in `line` closest to screen column `target_vcol`.
+pub fn visual_col_to_char_col(line: &str, target_vcol: usize, tab_size: usize) -> usize {
+    let mut end = 0;
+    for c in Cells::new(line, 0, tab_size) {
+        if c.vcol + c.width / 2 >= target_vcol {
+            return c.char_start;
+        }
+        end = c.char_start + c.char_len;
+    }
+    end
+}
+
 /// Char positions at which the rows of `text` start when wrapped at `cols` columns (the first is
 /// 0). Every row starts at screen column 0; a character that doesn't fit moves to the next row.
 pub fn wrap_starts(text: &str, cols: usize, tab_size: usize) -> Vec<usize> {

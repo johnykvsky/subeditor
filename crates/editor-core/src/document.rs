@@ -17,6 +17,7 @@ use crate::async_io::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::buffer::TextBuffer;
+use crate::cells::{end_vcol, visual_col_to_char_col, Cells};
 use crate::config::Settings;
 use crate::encoding::{can_encode, EncodingId, LineEnding};
 use crate::history::{EditDelta, EditOp, MergeKind, Transaction, UndoHistory};
@@ -720,6 +721,10 @@ impl Document {
         match result {
             Ok(meta) => {
                 self.history.complete_async_save(t.state_id);
+                if self.line_ending != t.line_ending {
+                    // Changed while the save was running: the file still has the old one
+                    self.history.mark_dirty_always();
+                }
                 if self.encoding != t.encoding {
                     self.chosen_encoding = Some(t.encoding);
                 }
@@ -1191,7 +1196,28 @@ impl Document {
         let len = self.buffer.len_chars();
         let max_line = self.buffer.len_lines().saturating_sub(1);
 
+        // With word wrap, vertical moves go by the rows on screen. Until the text has been laid out
+        // once there are none, and they go by lines.
+        let vertical = matches!(
+            dir,
+            CursorMove::Up | CursorMove::Down | CursorMove::PageUp(_) | CursorMove::PageDown(_)
+        );
+        let wrap = self.wrap_index.get_mut();
+        let wrapped = vertical && self.word_wrap && wrap.cols() > 0;
+        if wrapped {
+            wrap.update(self.buffer.rope(), wrap.cols(), self.tab_size);
+        }
+
         for sel in self.selections.selections_mut() {
+            if wrapped {
+                let (head, vcol) = move_by_rows(&self.buffer, wrap, self.tab_size, sel, dir);
+                sel.head = head;
+                if !extend {
+                    sel.anchor = head;
+                }
+                sel.preferred_col = Some(vcol);
+                continue;
+            }
             let mut pref = sel.preferred_col;
             let new_head = match dir {
                 CursorMove::Left => {
@@ -1416,64 +1442,78 @@ impl Document {
     }
 
     pub fn move_lines_up(&mut self) {
-        if self.read_only {
-            return;
-        }
-        let sel = self.selections.primary();
-        let start_l = self.buffer.char_to_line_col(sel.start()).0;
-        let end_l = self.buffer.char_to_line_col(sel.end()).0;
-        if start_l == 0 {
-            return;
-        }
-
-        let above_text = self.buffer.line_text_no_eol(start_l - 1);
-        let mut block_lines = Vec::with_capacity(end_l - start_l + 1);
-        for l in start_l..=end_l {
-            block_lines.push(self.buffer.line_text_no_eol(l));
-        }
-        let range_start = self.buffer.line_start_char(start_l - 1);
-        let range_end = self.buffer.line_end_char_no_eol(end_l);
-        let replacement = format!("{}\n{}", block_lines.join("\n"), above_text);
-
-        let shift = above_text.chars().count() + 1;
-        let new_sel = Selection::range(
-            sel.anchor.saturating_sub(shift),
-            sel.head.saturating_sub(shift),
-        );
-        self.apply_edits_atomic(
-            vec![(range_start, range_end, replacement)],
-            Some(SelectionSet::from_selection(new_sel)),
-            None,
-        );
+        self.move_lines(true);
     }
 
     pub fn move_lines_down(&mut self) {
+        self.move_lines(false);
+    }
+
+    /// Move the lines touched by any selection past the line above (`up`) or below them, as one
+    /// undoable step. Neighbouring lines move as one block; a block already at the edge stays.
+    fn move_lines(&mut self, up: bool) {
         if self.read_only {
             return;
         }
-        let sel = self.selections.primary();
-        let start_l = self.buffer.char_to_line_col(sel.start()).0;
-        let end_l = self.buffer.char_to_line_col(sel.end()).0;
-        if end_l + 1 >= self.buffer.len_lines() {
+        let line_of = |pos: usize| self.buffer.char_to_line_col(pos).0;
+        // `(first, last)` lines, in order because selections are sorted
+        let mut blocks: Vec<(usize, usize)> = Vec::new();
+        for sel in self.selections.selections() {
+            let (first, last) = (line_of(sel.start()), line_of(sel.end()));
+            match blocks.last_mut() {
+                Some(b) if first <= b.1 + 1 => b.1 = b.1.max(last),
+                _ => blocks.push((first, last)),
+            }
+        }
+        let total_lines = self.buffer.len_lines();
+        let stuck = |&(first, last): &(usize, usize)| {
+            if up {
+                first == 0
+            } else {
+                last + 1 >= total_lines
+            }
+        };
+        blocks.retain(|b| !stuck(b));
+        if blocks.is_empty() {
             return;
         }
 
-        let below_text = self.buffer.line_text_no_eol(end_l + 1);
-        let mut block_lines = Vec::with_capacity(end_l - start_l + 1);
-        for l in start_l..=end_l {
-            block_lines.push(self.buffer.line_text_no_eol(l));
+        let mut edits = Vec::with_capacity(blocks.len());
+        let mut shifts = Vec::with_capacity(blocks.len());
+        for &(first, last) in &blocks {
+            let other = if up { first - 1 } else { last + 1 };
+            let other_text = self.buffer.line_text_no_eol(other);
+            let block = self.buffer.slice_to_string(
+                self.buffer.line_start_char(first),
+                self.buffer.line_end_char_no_eol(last),
+            );
+            shifts.push(other_text.chars().count() + 1);
+            edits.push((
+                self.buffer.line_start_char(first.min(other)),
+                self.buffer.line_end_char_no_eol(last.max(other)),
+                if up {
+                    format!("{block}\n{other_text}")
+                } else {
+                    format!("{other_text}\n{block}")
+                },
+            ));
         }
-        let range_start = self.buffer.line_start_char(start_l);
-        let range_end = self.buffer.line_end_char_no_eol(end_l + 1);
-        let replacement = format!("{}\n{}", below_text, block_lines.join("\n"));
 
-        let shift = below_text.chars().count() + 1;
-        let new_sel = Selection::range(sel.anchor + shift, sel.head + shift);
-        self.apply_edits_atomic(
-            vec![(range_start, range_end, replacement)],
-            Some(SelectionSet::from_selection(new_sel)),
-            None,
-        );
+        // Every edit keeps the length of the text, so a selection only shifts with its own block
+        let moved = self
+            .selections
+            .selections()
+            .iter()
+            .map(|sel| {
+                let line = line_of(sel.start());
+                let block = blocks.iter().position(|b| (b.0..=b.1).contains(&line));
+                let shift = block.map_or(0, |i| shifts[i]);
+                let map = |pos: usize| if up { pos - shift } else { pos + shift };
+                Selection::range(map(sel.anchor), map(sel.head))
+            })
+            .collect();
+        let after = SelectionSet::from_vec(moved, self.selections.primary_index());
+        self.apply_edits_atomic(edits, Some(after), None);
     }
 
     pub fn indent_lines(&mut self) {
@@ -1755,6 +1795,51 @@ impl Document {
         self.bump_edit(deltas);
         true
     }
+}
+
+/// Move a caret vertically by wrapped rows. Returns its new position and the screen column to aim
+/// for on further vertical moves.
+fn move_by_rows(
+    buffer: &TextBuffer,
+    wrap: &WrapIndex,
+    tab_size: usize,
+    sel: &Selection,
+    dir: CursorMove,
+) -> (usize, usize) {
+    let row_text = |line: usize, segment: usize| {
+        let len = buffer.line_len_chars_no_eol(line);
+        let (start, end) = wrap.segment_cols(line, segment, len);
+        (start, buffer.line_slice_chars(line, start, end - start))
+    };
+    let (line, col) = buffer.char_to_line_col(sel.head);
+    let row = wrap.row_of(line, col);
+    let vcol = sel.preferred_col.unwrap_or_else(|| {
+        let (start, text) = row_text(line, wrap.line_at_row(row).1);
+        let before: String = text.chars().take(col - start).collect();
+        end_vcol(&before, 0, tab_size)
+    });
+
+    let last_row = wrap.total_rows().saturating_sub(1);
+    let target = match dir {
+        CursorMove::Up if row == 0 => return (0, vcol),
+        CursorMove::Down if row >= last_row => return (buffer.len_chars(), vcol),
+        CursorMove::Up => row - 1,
+        CursorMove::Down => row + 1,
+        CursorMove::PageUp(rows) => row.saturating_sub(rows),
+        CursorMove::PageDown(rows) => (row + rows).min(last_row),
+        _ => return (sel.head, vcol),
+    };
+    let (line, segment) = wrap.line_at_row(target);
+    let (start, text) = row_text(line, segment);
+    let mut in_row = visual_col_to_char_col(&text, vcol, tab_size);
+    if segment > 0 && in_row == 0 {
+        // The very start of a continuation row is where the row above ends, and the caret is
+        // shown there: use the first position that is on this row
+        in_row = Cells::new(&text, 0, tab_size)
+            .next()
+            .map_or(0, |c| c.char_len);
+    }
+    (buffer.line_col_to_char(line, start + in_row), vcol)
 }
 
 fn is_large_size(settings: &Settings, size_bytes: u64) -> bool {

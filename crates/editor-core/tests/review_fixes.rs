@@ -7,8 +7,12 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use editor_core::config::{config_dir, hot_exit_dir, session_path, user_settings_path};
+use editor_core::test_support::channel_sink;
 use editor_core::test_support::isolate_config_dir;
-use editor_core::{Command, EditorState, EncodingId, LineEnding, UiRequest};
+use editor_core::{
+    AsyncEvent, Command, ConfirmChoice, CursorMove, EditorState, EncodingId, IpcOpenRequest,
+    KeyStroke, LineEnding, Selection, SelectionSet, UiRequest,
+};
 
 /// The config directory is shared by the whole process.
 fn isolated() -> MutexGuard<'static, ()> {
@@ -279,4 +283,241 @@ fn a_picked_theme_is_remembered_without_resetting_other_options() {
     let state = window();
     assert_eq!(state.theme.name, "Light (Clean)");
     assert_eq!(state.settings.font_size, 18.0);
+}
+
+#[test]
+fn reopening_with_an_encoding_asks_before_dropping_changes() {
+    let _guard = isolated();
+    let mut state = window();
+    state.open_file(temp_file("reopen", b"disk"));
+    state.type_text("unsaved ");
+
+    state.reopen_active_with_encoding(EncodingId::Windows1250);
+    let dialog = state.confirm_close.clone().expect("a prompt");
+    assert!(dialog.message().0.contains("Windows-1250"), "{dialog:?}");
+    // The focused button is the harmless one
+    assert_eq!(
+        dialog.buttons()[dialog.selected_btn].1,
+        ConfirmChoice::Cancel
+    );
+    assert_eq!(dialog.choice_for_key("n"), Some(ConfirmChoice::Cancel));
+    assert_eq!(dialog.choice_for_key("s"), None);
+    state.resolve_confirm_close(ConfirmChoice::Cancel);
+    assert_eq!(text(&state), "unsaved disk");
+    assert_eq!(state.active_doc().encoding, EncodingId::Utf8);
+
+    state.reopen_active_with_encoding(EncodingId::Windows1250);
+    state.resolve_confirm_close(ConfirmChoice::DontSave);
+    assert_eq!(text(&state), "disk");
+    assert_eq!(state.active_doc().encoding, EncodingId::Windows1250);
+    assert_eq!(state.documents.len(), 1);
+
+    // Nothing to lose, nothing to ask
+    state.reopen_active_with_encoding(EncodingId::Utf8);
+    assert!(state.confirm_close.is_none());
+    assert_eq!(state.active_doc().encoding, EncodingId::Utf8);
+}
+
+#[test]
+fn a_line_ending_changed_during_a_save_stays_unsaved() {
+    let _guard = isolated();
+    let path = temp_file("eol_race", b"a\nb\n");
+    let mut state = window();
+    state.open_file(path.clone());
+    let (sink, rx) = channel_sink();
+    state.set_async_sink(sink);
+    state.type_text("x");
+    state.execute_command(Command::Save);
+    state.active_doc_mut().set_line_ending(LineEnding::Crlf);
+    let saved = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(saved, AsyncEvent::FileSaved { .. }));
+    state.apply_async_event(saved);
+    assert!(state.active_doc().is_dirty());
+    state.active_doc_mut().save(false).unwrap();
+    assert!(!state.active_doc().is_dirty());
+    assert_eq!(fs::read(&path).unwrap(), b"xa\r\nb\r\n");
+}
+
+#[test]
+fn waiting_ignores_files_that_did_not_open() {
+    let _guard = isolated();
+    let mut state = window();
+    state.type_text("unrelated");
+    let token = std::sync::Arc::new(());
+    let mut wait_for = |files: Vec<PathBuf>| {
+        let req = IpcOpenRequest {
+            files: files.into_iter().map(|p| (p, None, None)).collect(),
+            stdin_bytes: None,
+            wait: true,
+        };
+        state.apply_ipc_request_with_wait(req, Some(token.clone()));
+        let waited = state.documents.iter().filter(|d| !d.wait_tokens.is_empty());
+        waited.map(|d| d.display_title()).collect::<Vec<_>>()
+    };
+    // A directory can't be opened
+    assert!(wait_for(vec![config_dir()]).is_empty());
+    assert_eq!(std::sync::Arc::strong_count(&token), 1);
+    let good = temp_file("waited", b"x");
+    let name = good.file_name().unwrap().to_str().unwrap().to_string();
+    assert_eq!(wait_for(vec![config_dir(), good]), [name]);
+}
+
+#[test]
+fn invalid_keymap_entries_do_not_disable_the_others() {
+    let _guard = isolated();
+    let _ = window(); // creates the config directory
+    fs::write(
+        editor_core::config::user_keymap_path(),
+        r#"[ { "keys": ["ctrl+j"], "command": "nope" },
+             { "keys": ["ctrl+"], "command": "save" },
+             { "keys": ["ctrl+u"], "command": "save" } ]"#,
+    )
+    .unwrap();
+    let state = window();
+    let key = KeyStroke::parse("ctrl+u").unwrap();
+    assert_eq!(state.keymap.lookup_single(&key), Some(Command::Save));
+    let status = state.status_message.unwrap();
+    assert!(status.contains("entry 1") && status.contains("nope"));
+    assert!(status.contains("entry 2") && !status.contains("entry 3"));
+    assert!(status.len() < 200, "{status}");
+}
+
+#[test]
+fn an_unreadable_backup_is_moved_to_recovery() {
+    let _guard = isolated();
+    let mut state = EditorState::new(&[]);
+    state.type_text("precious");
+    state.save_session().unwrap();
+    let backup = fs::read_dir(hot_exit_dir()).unwrap().next();
+    fs::write(backup.unwrap().unwrap().path(), b"precious \xff").unwrap();
+
+    for run in 0..3 {
+        let mut state = EditorState::new(&[]);
+        let warned = state.status_message.is_some();
+        assert_eq!(warned, run == 0, "{:?}", state.status_message);
+        state.type_text("more");
+        state.save_session().unwrap();
+    }
+    let kept: Vec<_> = fs::read_dir(config_dir().join("recovery"))
+        .unwrap()
+        .map(|f| fs::read(f.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(kept, [b"precious \xff"]);
+}
+
+/// `(line, column)` of the caret after each of `n` moves.
+fn walk(state: &mut EditorState, dir: CursorMove, n: usize) -> Vec<(usize, usize)> {
+    let doc = state.active_doc_mut();
+    let mut step = || {
+        doc.move_cursors(dir, false, false);
+        doc.buffer.char_to_line_col(doc.selections.primary().head)
+    };
+    (0..n).map(|_| step()).collect()
+}
+
+fn wrapped(content: &str, cols: usize) -> EditorState {
+    let mut state = window();
+    let doc = state.active_doc_mut();
+    doc.insert_text(content, None);
+    doc.word_wrap = true;
+    let tab_size = doc.tab_size;
+    let rope = doc.buffer.rope().clone();
+    doc.wrap_index.get_mut().update(&rope, cols, tab_size);
+    state
+}
+
+#[test]
+fn up_and_down_follow_wrapped_rows() {
+    let _guard = isolated();
+    // Rows at 10 columns: 0123456789 | abcdefghij | KL, then "xy", then "0123456789ab"
+    let mut state = wrapped("0123456789abcdefghijKL\nxy\n0123456789ab", 10);
+    state.active_doc_mut().go_to_line_col(1, Some(5));
+    let down = walk(&mut state, CursorMove::Down, 6);
+    // The column is kept through shorter rows; the last step goes to the end of the text
+    assert_eq!(down, [(0, 14), (0, 22), (1, 2), (2, 4), (2, 12), (2, 12)]);
+    let up = walk(&mut state, CursorMove::Up, 6);
+    assert_eq!(up, [(2, 4), (1, 2), (0, 22), (0, 14), (0, 4), (0, 0)]);
+
+    // From the first column every step still reaches the next row
+    state.active_doc_mut().go_to_line_col(1, None);
+    let down = walk(&mut state, CursorMove::Down, 3);
+    assert_eq!(down, [(0, 11), (0, 21), (1, 0)]);
+
+    // Pages count rows too
+    state.active_doc_mut().go_to_line_col(1, Some(5));
+    assert_eq!(walk(&mut state, CursorMove::PageDown(4), 1), [(2, 4)]);
+    assert_eq!(walk(&mut state, CursorMove::PageUp(3), 1), [(0, 14)]);
+
+    // Without wrapping, by lines
+    state.active_doc_mut().word_wrap = false;
+    state.active_doc_mut().go_to_line_col(1, Some(2));
+    assert_eq!(walk(&mut state, CursorMove::Down, 1), [(1, 1)]);
+}
+
+/// Up and Down always change the row by exactly one, whatever the characters.
+#[test]
+fn vertical_moves_never_get_stuck_or_skip_rows() {
+    let _guard = isolated();
+    let content =
+        "\tone\ttwo \u{6f22}\u{5b57}\u{6f22}\u{5b57}\u{6f22}\u{5b57} e\u{301}e\u{301}e\u{301}\n\n"
+            .repeat(3)
+            + &"e\u{301}".repeat(9)
+            + "\nend";
+    for cols in [7, 10, 11] {
+        for start in 0..12 {
+            let mut state = wrapped(&content, cols);
+            let doc = state.active_doc_mut();
+            doc.selections = SelectionSet::single(doc.buffer.next_grapheme_boundary(start));
+            let row = |doc: &editor_core::Document| {
+                let head = doc.selections.primary().head;
+                let (line, col) = doc.buffer.char_to_line_col(head);
+                let index = doc.wrap_index.borrow();
+                (index.row_of(line, col), index.total_rows() - 1)
+            };
+            let (first, last) = row(doc);
+            for want in first + 1..=last {
+                doc.move_cursors(CursorMove::Down, false, false);
+                assert_eq!(row(doc).0, want, "cols {cols}, start {start}");
+            }
+            for want in (0..last).rev() {
+                doc.move_cursors(CursorMove::Up, false, false);
+                assert_eq!(row(doc).0, want, "cols {cols}, start {start}");
+            }
+        }
+    }
+}
+
+#[test]
+fn moving_lines_moves_those_of_every_cursor() {
+    let _guard = isolated();
+    let mut state = window();
+    let doc = state.active_doc_mut();
+    doc.insert_text("a\nbb\nccc\ndd\ne", None);
+    let carets = |doc: &editor_core::Document| -> Vec<(usize, usize)> {
+        let sels = doc.selections.selections().iter();
+        sels.map(|s| doc.buffer.char_to_line_col(s.head)).collect()
+    };
+    let at = |doc: &editor_core::Document, line, col| {
+        Selection::caret(doc.buffer.line_col_to_char(line, col))
+    };
+    doc.selections = SelectionSet::from_vec(vec![at(doc, 1, 1), at(doc, 4, 1)], 0);
+    doc.move_lines_up();
+    assert_eq!(doc.buffer.to_string_full(), "bb\na\nccc\ne\ndd");
+    assert_eq!(carets(doc), [(0, 1), (3, 1)]);
+    // The first block is at the top already; the other one still moves
+    doc.move_lines_up();
+    assert_eq!(doc.buffer.to_string_full(), "bb\na\ne\nccc\ndd");
+    assert_eq!(carets(doc), [(0, 1), (2, 1)]);
+    doc.move_lines_down();
+    assert_eq!(doc.buffer.to_string_full(), "a\nbb\nccc\ne\ndd");
+    assert_eq!(carets(doc), [(1, 1), (3, 1)]);
+    // One undo step each
+    doc.undo();
+    assert_eq!(doc.buffer.to_string_full(), "bb\na\ne\nccc\ndd");
+
+    // Neighbouring lines move together
+    doc.selections = SelectionSet::from_vec(vec![at(doc, 1, 0), at(doc, 2, 0)], 1);
+    doc.move_lines_down();
+    assert_eq!(doc.buffer.to_string_full(), "bb\nccc\na\ne\ndd");
+    assert_eq!(carets(doc), [(2, 0), (3, 0)]);
 }

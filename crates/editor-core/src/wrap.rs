@@ -68,6 +68,11 @@ impl WrapIndex {
         }
     }
 
+    /// Columns the text was last wrapped at; 0 before the first `update`.
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
     // The methods below need an `update` after the last change to the text.
 
     pub fn total_rows(&self) -> usize {
@@ -80,6 +85,8 @@ impl WrapIndex {
         let line = line.min(self.starts.len().saturating_sub(2));
         let segment = match self.uneven.get(&line) {
             Some(starts) => starts.partition_point(|&s| s < col).saturating_sub(1),
+            // An uneven line without an entry has a single row, however many chars it has
+            None if self.starts[line + 1] - self.starts[line] == 1 => 0,
             None => col.saturating_sub(1) / self.cols,
         };
         self.starts[line] + segment
@@ -127,6 +134,11 @@ mod tests {
         assert_eq!(idx.line_at_row(2), (0, 2));
         assert_eq!(idx.line_at_row(3), (1, 0));
         assert_eq!(idx.line_at_row(99), (3, 0));
+        // More chars than columns, but combining accents take none: a single row
+        let accents = Rope::from_str(&"e\u{301}".repeat(4));
+        let mut one = WrapIndex::default();
+        one.update(&accents, 4, 4);
+        assert_eq!((one.total_rows(), one.row_of(0, 8)), (1, 0));
         // A new width rebuilds
         idx.update(&rope, 100, 4);
         assert_eq!(idx.total_rows(), 4);

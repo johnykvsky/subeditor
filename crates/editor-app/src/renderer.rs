@@ -1380,8 +1380,7 @@ fn render_confirm_close_modal(
     canvas.fill_rect(b, t.palette_bg);
     canvas.stroke_rect(b, 1, t.input_focus_border);
 
-    let title = format!("Save changes to \"{}\" before closing?", dlg.doc_title);
-    let subtitle = "Your changes will be lost if you don't save them.";
+    let (title, subtitle) = dlg.message();
     let title_font = 13.5 * layout.scale;
     let sub_font = 12.0 * layout.scale;
 
@@ -1414,9 +1413,8 @@ fn render_confirm_close_modal(
         );
     });
 
-    let labels = ["Save", "Don't Save", "Cancel"];
     let btn_font = 12.5 * layout.scale;
-    for (i, &rect) in layout.confirm_buttons.iter().enumerate() {
+    for (i, (&rect, &(label, _))) in layout.confirm_buttons.iter().zip(dlg.buttons()).enumerate() {
         let is_sel = dlg.selected_btn == i;
         let is_hover = rect.contains(mouse_pos.0, mouse_pos.1);
         let bg = if is_sel {
@@ -1441,11 +1439,11 @@ fn render_confirm_close_modal(
         } else {
             t.button_fg
         };
-        let label_w = (labels[i].len() as f32) * 7.0 * layout.scale;
+        let label_w = (label.len() as f32) * 7.0 * layout.scale;
         let tx = rect.x + ((rect.w as f32 - label_w) * 0.5).max(8.0) as i32;
         let ty = rect.y + (rect.h - layout.px(16.0)) / 2;
         canvas.with_clip(rect, |c| {
-            text_engine.draw_ui_text(c, tx, ty, labels[i], fg, btn_font, false, is_sel);
+            text_engine.draw_ui_text(c, tx, ty, label, fg, btn_font, false, is_sel);
         });
     }
 }
@@ -1580,6 +1578,14 @@ mod tests {
         state.execute_command(Command::CloseTab);
         assert!(state.confirm_close.is_some());
         let layout3 = UiLayout::compute(&state, &closed_menu, w as i32, h as i32, 1.0, char_w);
+        let dialog = state.confirm_close.as_ref().unwrap();
+        assert_eq!(layout3.confirm_buttons.len(), dialog.buttons().len());
+        for pair in layout3.confirm_buttons.windows(2) {
+            assert!(
+                pair[0].right() < pair[1].x,
+                "in reading order, not overlapping"
+            );
+        }
         {
             let mut canvas = Canvas::new(&mut pixels, w, h);
             render_frame(
