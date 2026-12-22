@@ -1,5 +1,6 @@
 pub mod async_io;
 pub mod buffer;
+pub mod cells;
 pub mod config;
 pub mod document;
 pub mod encoding;

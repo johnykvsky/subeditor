@@ -401,7 +401,7 @@ impl EncodingId {
     }
 }
 
-/// Detect encoding from raw file bytes: BOM check -> strict UTF-8 -> `chardetng` -> `fallback`.
+/// Detect encoding from raw file bytes: BOM check -> UTF-16 without BOM -> strict UTF-8 -> `chardetng` -> `fallback`.
 pub fn detect_encoding(bytes: &[u8], fallback: EncodingId) -> EncodingId {
     if bytes.is_empty() {
         return EncodingId::Utf8;
@@ -424,15 +424,8 @@ pub fn detect_encoding(bytes: &[u8], fallback: EncodingId) -> EncodingId {
         return EncodingId::Utf16BeBom;
     }
 
-    // 2. Check if valid UTF-8 (fast path for ASCII & UTF-8; allow incomplete multi-byte sequence
-    //    at the very end when `bytes` is a prefix sample of a larger streamed file)
-    match std::str::from_utf8(bytes) {
-        Ok(_) => return EncodingId::Utf8,
-        Err(e) if e.error_len().is_none() && bytes.len() >= 4096 => return EncodingId::Utf8,
-        Err(_) => {}
-    }
-
-    // 3. Heuristic null-byte check for UTF-16 without BOM
+    // 2. Heuristic null-byte check for UTF-16 without BOM. Before UTF-8, because UTF-16 text in
+    //    a Latin script is also valid UTF-8 (NUL is an ASCII character)
     let sample = &bytes[..bytes.len().min(4096)];
     if sample.len() >= 4 && sample.len().is_multiple_of(2) {
         let mut even_nulls = 0usize;
@@ -453,6 +446,14 @@ pub fn detect_encoding(bytes: &[u8], fallback: EncodingId) -> EncodingId {
         if even_nulls > pairs / 3 && odd_nulls == 0 {
             return EncodingId::Utf16Be;
         }
+    }
+
+    // 3. Check if valid UTF-8 (fast path for ASCII & UTF-8; allow incomplete multi-byte sequence
+    //    at the very end when `bytes` is a prefix sample of a larger streamed file)
+    match std::str::from_utf8(bytes) {
+        Ok(_) => return EncodingId::Utf8,
+        Err(e) if e.error_len().is_none() && bytes.len() >= 4096 => return EncodingId::Utf8,
+        Err(_) => {}
     }
 
     // 4. Statistical detection via `chardetng`

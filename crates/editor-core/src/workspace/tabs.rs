@@ -282,6 +282,15 @@ impl EditorState {
                 self.closed_tabs.remove(0);
             }
         }
+        // Tabs after the closed one moved left: keep pointing at the same documents
+        if idx < self.active_tab {
+            self.active_tab -= 1;
+        }
+        match self.confirm_close {
+            Some(ref dlg) if dlg.tab_idx == idx => self.confirm_close = None,
+            Some(ref mut dlg) if dlg.tab_idx > idx => dlg.tab_idx -= 1,
+            _ => {}
+        }
         if self.documents.is_empty() {
             self.new_tab();
         } else if self.active_tab >= self.documents.len() {

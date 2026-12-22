@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use cosmic_text::{
     Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight, Wrap,
 };
+use editor_core::cells::{Cell, Cells};
 use editor_core::{HighlightSpan, Rgba};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -365,8 +366,67 @@ impl TextEngine {
         w
     }
 
-    /// Draw a syntax-highlighted code line with rich spans in one shaping pass.
+    /// Draw a syntax-highlighted code line. Characters whose font may not follow the monospace grid
+    /// (wide ones, emoji, symbols) are placed at their screen column one by one, so carets and
+    /// selections line up; everything else is shaped in one go.
     pub fn draw_code_line(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        x: i32,
+        y: i32,
+        text: &str,
+        spans: &[HighlightSpan],
+        default_fg: Rgba,
+        font_family: &str,
+        font_size: f32,
+        line_height_px: f32,
+    ) {
+        let off_grid = |c: &Cell| c.width != 1 || c.text.starts_with(|ch| ch >= '\u{2000}');
+        let mut draw = |piece: &str, start: usize, vcol: usize, char_w: f32, me: &mut Self| {
+            let end = start + piece.len();
+            let piece_spans: Vec<HighlightSpan> = spans
+                .iter()
+                .filter(|s| s.start_byte < end && s.end_byte > start)
+                .map(|s| HighlightSpan {
+                    start_byte: s.start_byte.max(start) - start,
+                    end_byte: s.end_byte.min(end) - start,
+                    ..s.clone()
+                })
+                .collect();
+            let px = x + (vcol as f32 * char_w).round() as i32;
+            me.draw_code_run(
+                canvas,
+                px,
+                y,
+                piece,
+                &piece_spans,
+                default_fg,
+                font_family,
+                font_size,
+                line_height_px,
+            );
+        };
+        if text.is_ascii() {
+            draw(text, 0, 0, 0.0, self);
+            return;
+        }
+        let char_w = self.measure_mono_cell(font_family, font_size);
+        let (mut run_start, mut run_vcol) = (0, 0);
+        let mut byte = 0;
+        for c in Cells::new(text, 0, 1) {
+            let end = byte + c.text.len();
+            if off_grid(&c) {
+                draw(&text[run_start..byte], run_start, run_vcol, char_w, self);
+                draw(c.text, byte, c.vcol, char_w, self);
+                (run_start, run_vcol) = (end, c.vcol + c.width);
+            }
+            byte = end;
+        }
+        draw(&text[run_start..], run_start, run_vcol, char_w, self);
+    }
+
+    /// Draw part of a code line with rich spans in one shaping pass.
+    fn draw_code_run(
         &mut self,
         canvas: &mut Canvas<'_>,
         x: i32,
@@ -557,4 +617,39 @@ fn system_font_for(generic: &str) -> Option<String> {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn system_font_for(_generic: &str) -> Option<String> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever font draws the wide characters, the text after them stays on the grid.
+    #[test]
+    fn text_after_wide_characters_starts_at_its_column() {
+        let mut engine = TextEngine::new();
+        let char_w = engine.measure_mono_cell("monospace", 14.0);
+        let (w, h) = (300, 24);
+        let mut draw = |text: &str| {
+            let mut pixels = vec![0u32; w * h];
+            let mut canvas = Canvas::new(&mut pixels, w, h);
+            let white = Rgba::rgb(255, 255, 255);
+            engine.draw_code_line(&mut canvas, 0, 0, text, &[], white, "monospace", 14.0, 20.0);
+            pixels
+        };
+        let wide = draw("\u{6f22}\u{1f642}\u{2192}xyz");
+        let plain = draw("     xyz");
+        let from = (char_w * 5.5) as usize;
+        let ink = |p: &[u32]| -> Vec<bool> {
+            (0..w * h)
+                .filter(|i| i % w >= from)
+                .map(|i| p[i] != 0)
+                .collect()
+        };
+        let (a, b) = (ink(&wide), ink(&plain));
+        assert!(b.contains(&true));
+        // Rounding to whole pixels may shift the glyphs by one
+        let near = |i: usize| b[i] || (i > 0 && b[i - 1]) || b.get(i + 1) == Some(&true);
+        assert!((0..a.len()).filter(|&i| a[i]).all(near));
+        assert!(a.contains(&true));
+    }
 }

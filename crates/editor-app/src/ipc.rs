@@ -1,13 +1,14 @@
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use editor_core::{config::config_dir, IpcOpenRequest};
+use editor_core::config::{config_dir, create_private_file};
+use editor_core::IpcOpenRequest;
 
 /// Unix domain socket paths must fit within `sun_path` (104 bytes on macOS, 108 on Linux).
 /// Keep a safety margin for the terminating NUL.
@@ -56,33 +57,123 @@ pub fn running_instance_alive() -> bool {
     UnixStream::connect(instance_socket_path()).is_ok()
 }
 
-/// Try sending `req` to an already-running primary subnotepad instance.
-/// If `req.wait` is `true`, blocks until the remote tab is closed.
-/// Returns `true` if delivered (caller should exit immediately).
-pub fn try_forward_to_running_instance(req: &IpcOpenRequest) -> bool {
-    let sock_path = instance_socket_path();
-    let Ok(mut stream) = UnixStream::connect(&sock_path) else {
-        return false;
-    };
-    let Ok(payload) = req.to_json_line() else {
-        return false;
-    };
-    if stream.write_all(payload.as_bytes()).is_err() {
-        return false;
-    }
-    let _ = stream.flush();
-    let _ = stream.shutdown(Shutdown::Write);
-
-    if req.wait {
-        let mut ack = [0u8; 8];
-        let _ = stream.read(&mut ack);
-    }
-    true
+/// Outcome of handing a request to a running instance.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Forward {
+    Delivered,
+    /// Nothing is listening on the socket.
+    NoInstance,
+    /// An instance is running, but it didn't take the request.
+    Failed(String),
 }
 
-/// RAII guard that removes the Unix domain socket file when the primary instance exits.
+/// How long a running instance may take to confirm that it received a request.
+const ACK_TIMEOUT: Duration = Duration::from_secs(30);
+const ACK: &str = "received\n";
+const REFUSED: &str = "error\n";
+
+/// Try sending `req` to an already-running primary subnotepad instance.
+/// If `req.wait` is `true`, blocks until the remote tab is closed.
+pub fn try_forward_to_running_instance(req: &IpcOpenRequest) -> Forward {
+    let Ok(stream) = UnixStream::connect(instance_socket_path()) else {
+        return Forward::NoInstance;
+    };
+    match forward_over(&stream, req) {
+        Ok(()) => Forward::Delivered,
+        Err(e) => Forward::Failed(e.to_string()),
+    }
+}
+
+fn forward_over(mut stream: &UnixStream, req: &IpcOpenRequest) -> io::Result<()> {
+    let mut out = BufWriter::new(stream);
+    req.write_to(&mut out)?;
+    drop(out);
+    let _ = stream.shutdown(Shutdown::Write);
+
+    stream.set_read_timeout(Some(ACK_TIMEOUT))?;
+    // Byte by byte, so nothing after the reply is consumed
+    let mut reply = Vec::new();
+    let mut byte = [0u8; 1];
+    while !reply.ends_with(b"\n") && reply.len() < 64 {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => reply.push(byte[0]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // Versions up to 0.0.6 reply only once the waited-for tab is closed
+            Err(_) if req.wait && reply.is_empty() && req.stdin_bytes.is_none() => break,
+            Err(e) => return Err(e),
+        }
+    }
+    if reply == REFUSED.as_bytes() {
+        return Err(io::Error::other("the running window rejected the request"));
+    }
+    // Versions up to 0.0.6 close the connection without a word, and ignore piped text sent this way
+    if reply.is_empty() && req.stdin_bytes.is_some() {
+        return Err(io::Error::other("the running window did not reply"));
+    }
+    if req.wait && (reply.is_empty() || reply == ACK.as_bytes()) {
+        stream.set_read_timeout(None)?;
+        let _ = stream.read(&mut byte);
+    }
+    Ok(())
+}
+
+/// Proof of being the only primary instance: an exclusive lock on a file in the config directory,
+/// released by the system when the process ends, however it ends.
+pub struct PrimaryLock {
+    _file: Option<File>,
+}
+
+fn try_lock_primary() -> Option<PrimaryLock> {
+    let dir = config_dir();
+    let _ = fs::create_dir_all(&dir);
+    let Ok(file) = create_private_file(&dir.join("instance.lock")) else {
+        return Some(PrimaryLock { _file: None });
+    };
+    match file.try_lock() {
+        Ok(()) => Some(PrimaryLock { _file: Some(file) }),
+        Err(TryLockError::WouldBlock) => None,
+        // No locks on this filesystem: the socket is the only guard, as before
+        Err(TryLockError::Error(_)) => Some(PrimaryLock { _file: None }),
+    }
+}
+
+/// What this process should do with its request.
+pub enum Startup {
+    /// A running instance took it.
+    Forwarded,
+    /// Become the primary instance.
+    Primary(PrimaryLock),
+    /// A primary instance exists but can't take the request: open a separate window, which leaves
+    /// the session and the socket alone.
+    Standalone(String),
+}
+
+/// Forward `req` to the primary instance, or become it.
+pub fn forward_or_become_primary(req: &IpcOpenRequest) -> Startup {
+    // The lock is held but nothing listens while an instance is starting up or shutting down
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match try_forward_to_running_instance(req) {
+            Forward::Delivered => return Startup::Forwarded,
+            Forward::Failed(e) => return Startup::Standalone(e),
+            Forward::NoInstance => {}
+        }
+        if let Some(lock) = try_lock_primary() {
+            return Startup::Primary(lock);
+        }
+        if Instant::now() >= deadline {
+            return Startup::Standalone("the running window is not responding".into());
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+/// RAII guard that removes the Unix domain socket file when the primary instance exits, and then
+/// gives up the primary role.
 pub struct IpcServerGuard {
     sock_path: Option<PathBuf>,
+    _lock: PrimaryLock,
 }
 
 impl Drop for IpcServerGuard {
@@ -94,16 +185,19 @@ impl Drop for IpcServerGuard {
 }
 
 /// Bind the single-instance Unix socket and spawn a lightweight listener thread.
-pub fn start_ipc_server<F>(mut on_request: F) -> IpcServerGuard
+pub fn start_ipc_server<F>(lock: PrimaryLock, mut on_request: F) -> IpcServerGuard
 where
     F: FnMut(IpcOpenRequest, Option<Arc<dyn Send + Sync>>) + Send + 'static,
 {
     let sock_path = instance_socket_path();
-    // Safe to remove stale socket because `try_forward_to_running_instance` already checked liveness
+    // Stale: whoever holds the lock is the only primary instance
     let _ = fs::remove_file(&sock_path);
 
     let Ok(listener) = UnixListener::bind(&sock_path) else {
-        return IpcServerGuard { sock_path: None };
+        return IpcServerGuard {
+            sock_path: None,
+            _lock: lock,
+        };
     };
 
     let _ = thread::Builder::new()
@@ -113,13 +207,11 @@ where
                 // Requests are served one at a time; a client that connects and stalls must not
                 // block every later `subnotepad file` call
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut raw = String::new();
-                let read_ok = {
-                    let mut reader = BufReader::new((&stream).take(64 * 1024 * 1024));
-                    reader.read_line(&mut raw).is_ok()
-                };
-                if read_ok {
-                    if let Ok(req) = IpcOpenRequest::from_json_line(&raw) {
+                match IpcOpenRequest::read_from(&mut BufReader::new(&stream)) {
+                    Ok((req, ack)) => {
+                        if ack {
+                            let _ = (&stream).write_all(ACK.as_bytes());
+                        }
                         let wait_token: Option<Arc<dyn Send + Sync>> = if req.wait {
                             Some(Arc::new(WaitStreamOnDrop(stream)))
                         } else {
@@ -127,12 +219,16 @@ where
                         };
                         on_request(req, wait_token);
                     }
+                    Err(_) => {
+                        let _ = (&stream).write_all(REFUSED.as_bytes());
+                    }
                 }
             }
         });
 
     IpcServerGuard {
         sock_path: Some(sock_path),
+        _lock: lock,
     }
 }
 
@@ -140,64 +236,74 @@ where
 mod tests {
     use super::*;
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
 
+    fn request(files: Vec<PathBuf>, stdin: Option<Vec<u8>>, wait: bool) -> IpcOpenRequest {
+        IpcOpenRequest {
+            files: files.into_iter().map(|p| (p, Some(10), Some(2))).collect(),
+            stdin_bytes: stdin,
+            wait,
+        }
+    }
+
+    /// One test, because the socket and the lock are shared by the whole process.
     #[test]
-    fn test_unix_socket_roundtrip_and_wait_unblock() {
-        let sock =
-            std::env::temp_dir().join(format!("subnotepad_ipc_test_{}.sock", std::process::id()));
-        let _ = fs::remove_file(&sock);
+    fn requests_reach_the_single_primary_instance() {
+        use std::os::unix::ffi::OsStringExt;
 
-        let listener = UnixListener::bind(&sock).unwrap();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            if let Some(Ok(stream)) = listener.incoming().next() {
-                let mut raw = String::new();
-                BufReader::new(&stream).read_line(&mut raw).unwrap();
-                let req = IpcOpenRequest::from_json_line(&raw).unwrap();
-                let tok: Option<Arc<dyn Send + Sync>> = if req.wait {
-                    Some(Arc::new(WaitStreamOnDrop(stream)))
-                } else {
-                    None
-                };
-                tx.send((req, tok)).unwrap();
-            }
-        });
-
-        let sock_client = sock.clone();
-        let client_handle = thread::spawn(move || {
-            let mut client = UnixStream::connect(&sock_client).unwrap();
-            let sent = IpcOpenRequest {
-                files: vec![(PathBuf::from("/tmp/example.txt"), Some(10), Some(2))],
-                stdin_bytes: Some(b"hello from stdin pipe".to_vec()),
-                wait: true,
-            };
-            client
-                .write_all(sent.to_json_line().unwrap().as_bytes())
-                .unwrap();
-            let _ = client.shutdown(Shutdown::Write);
-            let mut ack = [0u8; 8];
-            let n = client.read(&mut ack).unwrap();
-            assert!(n > 0);
-        });
-
-        let (received, wait_tok) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(received.wait);
-        assert_eq!(received.files.len(), 1);
-        assert_eq!(received.files[0].1, Some(10));
+        editor_core::test_support::isolate_config_dir();
         assert_eq!(
-            received.stdin_bytes.as_deref(),
-            Some(&b"hello from stdin pipe"[..])
+            try_forward_to_running_instance(&request(vec![], None, false)),
+            Forward::NoInstance
         );
+        let Startup::Primary(lock) = forward_or_become_primary(&request(vec![], None, false))
+        else {
+            panic!("the first instance must become primary");
+        };
+        // Until it listens, others wait for it instead of taking over
+        assert!(try_lock_primary().is_none());
+        let (tx, rx) = mpsc::channel();
+        let guard = start_ipc_server(lock, move |req, tok| tx.send((req, tok)).unwrap());
+        let next = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
-        // Simulate user editing for 40ms then closing the tab (dropping `wait_tok`)
-        let t0 = Instant::now();
-        thread::sleep(Duration::from_millis(40));
-        drop(wait_tok);
+        // More piped text than one JSON line may hold, and a file name that isn't UTF-8
+        let name = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/\xff.txt".to_vec()));
+        let big = vec![b'x'; 40 << 20];
+        let sent = request(vec![name.clone()], Some(big), false);
+        assert!(matches!(
+            forward_or_become_primary(&sent),
+            Startup::Forwarded
+        ));
+        let (got, tok) = next();
+        assert_eq!(got.files, [(name, Some(10), Some(2))]);
+        assert!(got.stdin_bytes == sent.stdin_bytes && tok.is_none());
 
-        client_handle.join().unwrap();
-        assert!(t0.elapsed() >= Duration::from_millis(35));
+        // Garbage is refused without disturbing later requests
+        let mut bad = UnixStream::connect(instance_socket_path()).unwrap();
+        bad.write_all(b"nonsense\n").unwrap();
+        let mut reply = String::new();
+        bad.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, REFUSED);
 
-        let _ = fs::remove_file(&sock);
+        // The format of versions up to 0.0.6
+        let mut old = UnixStream::connect(instance_socket_path()).unwrap();
+        let line = request(vec![], Some(b"piped".to_vec()), false)
+            .to_json_line()
+            .unwrap();
+        old.write_all(line.as_bytes()).unwrap();
+        assert_eq!(next().0.stdin_bytes.as_deref(), Some(&b"piped"[..]));
+
+        // `--wait` returns once the tab is closed
+        let waiting = thread::spawn(|| {
+            try_forward_to_running_instance(&request(vec!["/tmp/a".into()], None, true))
+        });
+        let (got, tok) = next();
+        assert!(got.wait);
+        thread::sleep(Duration::from_millis(100));
+        assert!(!waiting.is_finished());
+        drop(tok);
+        assert_eq!(waiting.join().unwrap(), Forward::Delivered);
+
+        drop(guard);
+        assert!(try_lock_primary().is_some());
     }
 }

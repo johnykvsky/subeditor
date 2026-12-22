@@ -32,7 +32,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, UserAttentionType, Window, WindowId};
 
 use crate::canvas::{Canvas, Rect, TextEngine};
-use crate::ipc::IpcServerGuard;
+use crate::ipc::{IpcServerGuard, PrimaryLock, Startup};
 use crate::layout::{FindButtonId, StatusPillId, UiLayout};
 use crate::menu::{execute_menu_action, MenuAction, MenuEntry, MenuState};
 
@@ -198,6 +198,10 @@ struct EditorApp {
     pending_scroll_to_cursor: bool,
     last_caret_toggle: Instant,
     last_ext_check: Instant,
+    /// Last step of scrolling while a selection is dragged past the edge of the text.
+    last_drag_scroll: Instant,
+    /// Active document, its tab, number of tabs and window width the tab bar was scrolled for.
+    shown_tab: Option<(u64, usize, usize, u32)>,
     clipboard: Option<Clipboard>,
     exit_when_waited_closed: bool,
     _ipc_guard: Option<IpcServerGuard>,
@@ -207,9 +211,10 @@ struct EditorApp {
 impl EditorApp {
     fn new(
         initial_req: IpcOpenRequest,
-        is_primary_instance: bool,
+        primary_lock: Option<PrimaryLock>,
         proxy: EventLoopProxy<AppEvent>,
     ) -> Self {
+        let is_primary_instance = primary_lock.is_some();
         let has_cli_targets = !initial_req.files.is_empty();
         let cold_wait = initial_req.wait;
         // Non-blocking background load / save / search results wake the event loop via this sink
@@ -229,14 +234,12 @@ impl EditorApp {
             state.attach_wait_token_to_active(tok);
         }
 
-        let ipc_guard = if is_primary_instance {
+        let ipc_guard = primary_lock.map(|lock| {
             let ipc_proxy = proxy.clone();
-            Some(ipc::start_ipc_server(move |req, wait_tok| {
+            ipc::start_ipc_server(lock, move |req, wait_tok| {
                 let _ = ipc_proxy.send_event(AppEvent::IpcOpen(req, wait_tok));
-            }))
-        } else {
-            None
-        };
+            })
+        });
 
         // Watch config directory for live JSON hot-reload
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, _>| {
@@ -282,6 +285,8 @@ impl EditorApp {
             pending_scroll_to_cursor: has_cli_targets,
             last_caret_toggle: Instant::now(),
             last_ext_check: Instant::now(),
+            last_drag_scroll: Instant::now(),
+            shown_tab: None,
             clipboard: Clipboard::new().ok(),
             exit_when_waited_closed: cold_wait,
             _ipc_guard: ipc_guard,
@@ -364,13 +369,19 @@ impl EditorApp {
                 }
             }
             UiRequest::CopyToClipboard(text) => {
-                if let Some(ref mut cb) = self.clipboard {
-                    let _ = cb.set_text(text);
+                self.copy_to_clipboard(text);
+            }
+            UiRequest::CutToClipboard(text) => {
+                if self.copy_to_clipboard(text) {
+                    self.state.finish_cut();
                 }
             }
             UiRequest::PasteFromClipboard => {
-                if let Some(ref mut cb) = self.clipboard {
-                    if let Ok(text) = cb.get_text() {
+                match self.with_clipboard(|cb| cb.get_text()) {
+                    // Empty, or not text (e.g. an image)
+                    Err(arboard::Error::ContentNotAvailable) => {}
+                    Err(e) => self.state.set_status(format!("Could not paste: {e}")),
+                    Ok(text) => {
                         if self.state.palette.visible {
                             self.state.palette.input.insert(&text.replace('\n', " "));
                             self.state.rebuild_palette_items();
@@ -390,6 +401,31 @@ impl EditorApp {
                 platform::open_in_file_manager(&dir);
             }
             UiRequest::Quit => self.save_session_and_exit(event_loop),
+        }
+    }
+
+    /// Run `f` on the system clipboard, connecting to it first if that hasn't worked yet.
+    fn with_clipboard<T>(
+        &mut self,
+        f: impl FnOnce(&mut Clipboard) -> Result<T, arboard::Error>,
+    ) -> Result<T, arboard::Error> {
+        if self.clipboard.is_none() {
+            self.clipboard = Some(Clipboard::new()?);
+        }
+        match self.clipboard {
+            Some(ref mut cb) => f(cb),
+            None => Err(arboard::Error::ClipboardNotSupported),
+        }
+    }
+
+    /// Returns whether it worked; if not, the status bar says why.
+    fn copy_to_clipboard(&mut self, text: String) -> bool {
+        match self.with_clipboard(|cb| cb.set_text(text)) {
+            Ok(()) => true,
+            Err(e) => {
+                self.state.set_status(format!("Could not copy: {e}"));
+                false
+            }
         }
     }
 
@@ -786,11 +822,10 @@ impl EditorApp {
             }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("x") => {
                 let s = self.state.find.active_input_mut().selected_text();
-                if !s.is_empty() {
+                if !s.is_empty() && self.copy_to_clipboard(s) {
                     self.state.find.active_input_mut().insert("");
                     self.state.find.invalidate();
                     self.state.refresh_find_matches();
-                    self.handle_ui_request(UiRequest::CopyToClipboard(s), event_loop);
                 }
             }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
@@ -1241,8 +1276,9 @@ impl EditorApp {
             self.request_redraw();
             return true;
         }
+        let on_tabs = self.layout.tabs_view.contains(mx, my);
         for &(idx, tab_r, close_r) in &self.layout.tab_rects {
-            if tab_r.contains(mx, my) {
+            if on_tabs && tab_r.contains(mx, my) {
                 if button == MouseButton::Right {
                     self.state.palette.visible = false;
                     self.menu_state.open_top = None;
@@ -1602,23 +1638,8 @@ impl EditorApp {
                     self.request_redraw();
                 }
             }
-            DragMode::TextSelection => {
-                let (line, col) = self.layout.pixel_to_line_col(self.state.active_doc(), x, y);
-                let doc = self.state.active_doc_mut();
-                let pos = doc.buffer.line_col_to_char(line, col);
-                let anchor = doc.selections.primary().anchor;
-                doc.selections.set_primary(Selection::range(anchor, pos));
-                self.request_redraw();
-            }
-            DragMode::ColumnSelection {
-                anchor_line,
-                anchor_col,
-            } => {
-                let (line, col) = self.layout.pixel_to_line_col(self.state.active_doc(), x, y);
-                let doc = self.state.active_doc_mut();
-                doc.selections =
-                    SelectionSet::rectangular(&doc.buffer, anchor_line, anchor_col, line, col);
-                self.request_redraw();
+            DragMode::TextSelection | DragMode::ColumnSelection { .. } => {
+                self.extend_dragged_selection();
             }
             DragMode::Scrollbar { grab_offset_y } => {
                 let avail =
@@ -1642,6 +1663,92 @@ impl EditorApp {
         }
     }
 
+    /// Extend the selection being dragged to the text under the mouse, or to the nearest visible
+    /// text when the mouse is outside the editor.
+    fn extend_dragged_selection(&mut self) {
+        let e = self.layout.editor;
+        let (x, y) = (
+            self.mouse_pos
+                .0
+                .clamp(e.x as f32, e.right().max(e.x) as f32),
+            self.mouse_pos
+                .1
+                .clamp(e.y as f32, (e.bottom() - 1).max(e.y) as f32),
+        );
+        let (line, col) = self.layout.pixel_to_line_col(self.state.active_doc(), x, y);
+        let doc = self.state.active_doc_mut();
+        match self.drag {
+            DragMode::TextSelection => {
+                let pos = doc.buffer.line_col_to_char(line, col);
+                let anchor = doc.selections.primary().anchor;
+                doc.selections.set_primary(Selection::range(anchor, pos));
+            }
+            DragMode::ColumnSelection {
+                anchor_line,
+                anchor_col,
+            } => {
+                doc.selections =
+                    SelectionSet::rectangular(&doc.buffer, anchor_line, anchor_col, line, col);
+            }
+            _ => return,
+        }
+        self.request_redraw();
+    }
+
+    /// While a selection is dragged past an edge of the text, scroll that way, faster the further
+    /// out the mouse is. Returns when to call this again, if it is still needed.
+    fn scroll_while_dragging(&mut self, now: Instant) -> Option<Instant> {
+        const STEP: Duration = Duration::from_millis(30);
+        if !matches!(
+            self.drag,
+            DragMode::TextSelection | DragMode::ColumnSelection { .. }
+        ) {
+            return None;
+        }
+        let e = self.layout.editor;
+        let outside = |pos: f32, low: i32, high: i32| {
+            (pos - high as f32).max(0.0) - (low as f32 - pos).max(0.0)
+        };
+        let (mx, my) = self.mouse_pos;
+        let out_x = outside(mx, e.x, e.right());
+        let out_y = outside(my, e.y, e.bottom());
+        let max_y = self.layout.max_scroll_y(&self.state);
+        let speed = |out: f32, unit: f32| {
+            if out == 0.0 {
+                0.0
+            } else {
+                out.signum() * (unit * 0.5 + out.abs() * 0.4).min(unit * 8.0)
+            }
+        };
+        let dy = speed(out_y, self.layout.line_height);
+        let mut dx = speed(out_x, self.layout.char_width);
+        if dx > 0.0 {
+            // No further than the end of the longest line in reach: the one under the mouse
+            let row_y = my.clamp(e.y as f32, (e.bottom() - 1).max(e.y) as f32);
+            let doc = self.state.active_doc();
+            let (line, _) = self.layout.pixel_to_line_col(doc, 0.0, row_y);
+            let max_x = self.layout.line_width_px(doc, line) - e.w as f32 * 0.5;
+            dx = dx.min((max_x - doc.scroll_x).max(0.0));
+        }
+        let doc = self.state.active_doc_mut();
+        let new_y = (doc.scroll_y + dy).clamp(0.0, max_y);
+        let new_x = if doc.word_wrap {
+            doc.scroll_x
+        } else {
+            (doc.scroll_x + dx).max(0.0)
+        };
+        if (new_x, new_y) == (doc.scroll_x, doc.scroll_y) {
+            return None;
+        }
+        if now.duration_since(self.last_drag_scroll) >= STEP {
+            self.last_drag_scroll = now;
+            doc.scroll_x = new_x;
+            doc.scroll_y = new_y;
+            self.extend_dragged_selection();
+        }
+        Some(self.last_drag_scroll + STEP)
+    }
+
     fn handle_scroll(&mut self, delta: MouseScrollDelta) {
         let (dx, dy) = match delta {
             MouseScrollDelta::LineDelta(lx, ly) => (
@@ -1657,6 +1764,21 @@ impl EditorApp {
                 self.state.execute_command(Command::ZoomIn);
             } else if dy > 0.0 {
                 self.state.execute_command(Command::ZoomOut);
+            }
+            self.request_redraw();
+            return;
+        }
+
+        // Over the tab bar, either direction scrolls the tabs
+        if self
+            .layout
+            .tab_bar
+            .contains(self.mouse_pos.0, self.mouse_pos.1)
+        {
+            if let Some(ref win) = self.window {
+                let scale = win.scale_factor() as f32;
+                let delta = if dx.abs() > dy.abs() { dx } else { dy };
+                layout::scroll_tabs(&mut self.state, self.layout.width, scale, delta);
             }
             self.request_redraw();
             return;
@@ -1691,6 +1813,18 @@ impl EditorApp {
         let char_w = self
             .text_engine
             .measure_mono_cell(&self.state.settings.font_family, font_px);
+
+        // Bring the active tab into view when it changes, but let the wheel scroll it away
+        let tab_key = (
+            self.state.active_doc().id,
+            self.state.active_tab,
+            self.state.documents.len(),
+            size.width,
+        );
+        if self.shown_tab != Some(tab_key) {
+            self.shown_tab = Some(tab_key);
+            layout::scroll_to_active_tab(&mut self.state, size.width as i32, scale);
+        }
 
         self.layout = UiLayout::compute(
             &self.state,
@@ -1824,7 +1958,7 @@ impl ApplicationHandler<AppEvent> for EditorApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::ConfigChanged => {
-                self.state.reload_config();
+                self.state.config_files_changed();
                 self.request_redraw();
             }
             AppEvent::Async(ev) => {
@@ -1883,6 +2017,9 @@ impl ApplicationHandler<AppEvent> for EditorApp {
         let mut wake = self.last_ext_check + ext_check_interval;
         if self.window_focused {
             wake = wake.min(self.last_caret_toggle + blink_interval);
+        }
+        if let Some(next) = self.scroll_while_dragging(now) {
+            wake = wake.min(next);
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }
@@ -2107,9 +2244,18 @@ fn main() {
     }
 
     // By default, forward files / stdin pipe to an already-running subnotepad window
-    if !args.new_window && ipc::try_forward_to_running_instance(&ipc_req) {
-        return;
-    }
+    let primary_lock = if args.new_window {
+        None
+    } else {
+        match ipc::forward_or_become_primary(&ipc_req) {
+            Startup::Forwarded => return,
+            Startup::Primary(lock) => Some(lock),
+            Startup::Standalone(reason) => {
+                eprintln!("subnotepad: opening a separate window: {reason}");
+                None
+            }
+        }
+    };
 
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
@@ -2126,7 +2272,7 @@ fn main() {
         });
     }
 
-    let mut app = EditorApp::new(ipc_req, !args.new_window, proxy);
+    let mut app = EditorApp::new(ipc_req, primary_lock, proxy);
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         event_loop.run_app(&mut app)
     }));
@@ -2158,18 +2304,24 @@ mod tests {
 
     #[test]
     fn test_window_title_includes_lowercase_name_and_version() {
-        assert_eq!(APP_TITLE, "subnotepad 0.0.6");
+        assert_eq!(
+            APP_TITLE,
+            format!("subnotepad {}", env!("CARGO_PKG_VERSION"))
+        );
         let settings = Settings::default();
         let mut doc = Document::new_untitled(1, &settings, "base16-ocean.dark");
-        assert_eq!(format_window_title(&doc), "Untitled — subnotepad 0.0.6");
+        assert_eq!(format_window_title(&doc), format!("Untitled — {APP_TITLE}"));
 
         doc.insert_text("x", None);
-        assert_eq!(format_window_title(&doc), "● Untitled — subnotepad 0.0.6");
+        assert_eq!(
+            format_window_title(&doc),
+            format!("● Untitled — {APP_TITLE}")
+        );
 
         doc.file_path = Some(PathBuf::from("/tmp/notes.txt"));
         assert_eq!(
             format_window_title(&doc),
-            "● /tmp/notes.txt — subnotepad 0.0.6"
+            format!("● /tmp/notes.txt — {APP_TITLE}")
         );
     }
 

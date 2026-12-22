@@ -148,11 +148,7 @@ impl EditorState {
                 UiRequest::None
             }
             Command::Copy => UiRequest::CopyToClipboard(self.active_doc().copy_text()),
-            Command::Cut => {
-                let text = self.active_doc_mut().cut_text();
-                self.find.invalidate();
-                UiRequest::CopyToClipboard(text)
-            }
+            Command::Cut => UiRequest::CutToClipboard(self.active_doc().copy_text()),
             Command::Paste => UiRequest::PasteFromClipboard,
             Command::SelectAll => {
                 self.active_doc_mut().select_all();

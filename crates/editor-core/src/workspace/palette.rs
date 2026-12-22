@@ -204,12 +204,7 @@ impl EditorState {
                 UiRequest::None
             }
             PaletteAction::SetTheme(name) => {
-                self.theme = UiTheme::by_name(&name);
-                let theme_syn = self.theme.syntax_theme_name.clone();
-                for doc in &mut self.documents {
-                    doc.update_theme(&theme_syn);
-                }
-                self.set_status(format!("Theme: {}", self.theme.name));
+                self.set_theme(&name);
                 UiRequest::None
             }
             PaletteAction::OpenRecent(path) => {

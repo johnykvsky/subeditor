@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 use json_comments::StripComments;
@@ -61,7 +62,7 @@ pub const DEFAULT_KEYMAP_JSON: &str = r#"[
 ]
 "#;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub font_family: String,
@@ -170,10 +171,132 @@ pub fn hot_exit_dir() -> PathBuf {
     config_dir().join("hot_exit")
 }
 
+/// Create `dir` for the current user only; it holds the text of unsaved files.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Create or truncate a file only the current user can read.
+pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = options.mode(0o600).open(path)?;
+        // `mode` only applies to new files
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    options.open(path)
+}
+
+/// `raw` (JSON with comments) with the top-level string `key` set to `value`, leaving everything
+/// else, comments included, as it is. `None` when `raw` isn't an object this can edit safely.
+fn set_jsonc_string(raw: &str, key: &str, value: &str) -> Option<String> {
+    let parse = |s: &str| {
+        serde_json::from_reader::<_, serde_json::Map<String, serde_json::Value>>(
+            StripComments::new(s.as_bytes()),
+        )
+        .ok()
+    };
+    let mut want = parse(raw)?;
+    let old = want.insert(key.into(), value.into());
+    let quoted = serde_json::to_string(value).ok()?;
+
+    // Everything between strings and comments is ASCII punctuation, so bytes are enough
+    let b = raw.as_bytes();
+    let (mut i, mut depth) = (0, 0);
+    let mut open = None;
+    let mut last_key = None;
+    let mut span = None;
+    while i < b.len() {
+        let start = i;
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i += raw[i..].find('\n').unwrap_or(b.len() - i);
+                continue;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2 + raw[i + 2..].find("*/")? + 2;
+                continue;
+            }
+            b'#' => {
+                i += raw[i..].find('\n').unwrap_or(b.len() - i);
+                continue;
+            }
+            b'"' => {
+                i += 1;
+                while *b.get(i)? != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                if depth == 1 {
+                    match last_key.take() {
+                        Some(k) if k == key => span = Some(start..i),
+                        Some(_) => {}
+                        None => last_key = serde_json::from_str::<String>(&raw[start..i]).ok(),
+                    }
+                }
+                continue;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                open.get_or_insert(i + 1);
+            }
+            b'}' | b']' => depth -= 1,
+            b',' if depth == 1 => last_key = None,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let mut out = raw.to_string();
+    match (span, old) {
+        (Some(span), _) => out.replace_range(span, &quoted),
+        (None, None) => {
+            let comma = if want.len() > 1 { "," } else { "" };
+            out.insert_str(open?, &format!("\n    \"{key}\": {quoted}{comma}"));
+        }
+        // Present, but not as a string
+        (None, Some(_)) => return None,
+    }
+    (parse(&out)? == want).then_some(out)
+}
+
+/// Remember `theme` in the user's settings.json.
+pub fn save_theme_setting(theme: &str) -> Result<(), String> {
+    let path = user_settings_path();
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => "{\n}\n".into(),
+        Err(e) => return Err(e.to_string()),
+    };
+    let new = set_jsonc_string(&raw, "theme", theme).ok_or("settings.json could not be updated")?;
+    if new != raw {
+        crate::async_io::save_rope_streaming(
+            &ropey::Rope::from_str(&new),
+            &path,
+            EncodingId::Utf8,
+            LineEnding::Lf,
+        )?;
+    }
+    Ok(())
+}
+
 /// Ensure config directory and starter user files exist, then load user settings.
 pub fn ensure_and_load_settings() -> (Settings, Option<String>) {
     let dir = config_dir();
-    let _ = fs::create_dir_all(&dir);
+    if !dir.exists() {
+        let _ = create_private_dir(&dir);
+    }
 
     let settings_file = user_settings_path();
     if !settings_file.exists() {
@@ -520,7 +643,7 @@ struct KeymapEntryJson {
     command: Command,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Keymap {
     single: HashMap<KeyStroke, Command>,
     chords: HashMap<(KeyStroke, KeyStroke), Command>,
@@ -715,6 +838,27 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setting_a_jsonc_string_keeps_comments_and_other_keys() {
+        let set = |raw: &str| set_jsonc_string(raw, "theme", "New \"x\"");
+        for raw in [
+            "{}",
+            "{\n    // only a comment with \"theme\": \"no\"\n}\n",
+            "{ \"font_size\": 12.0 } // end",
+            "{ /* { \"theme\" */ \"a\": {\"theme\": \"inner\"}, \"theme\" : \"Old\", \"b\": [\"theme\", \"z\"] }",
+            "{ \"b\": \"theme\", \"theme\": \"O\\\"ld\" }",
+        ] {
+            let out = set(raw).unwrap_or_else(|| panic!("{raw}"));
+            let map: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_reader(StripComments::new(out.as_bytes())).unwrap();
+            assert_eq!(map["theme"], "New \"x\"", "{out}");
+            assert_eq!(out.matches("//").count(), raw.matches("//").count());
+            assert_eq!(out.contains("inner"), raw.contains("inner"));
+        }
+        assert_eq!(set("{ broken"), None);
+        assert_eq!(set("{ \"theme\": 5 }"), None);
+    }
 
     #[test]
     fn test_default_settings_jsonc_parses() {

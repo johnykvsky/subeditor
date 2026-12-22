@@ -445,12 +445,7 @@ pub fn execute_menu_action(state: &mut EditorState, action: MenuAction) -> UiReq
             UiRequest::None
         }
         MenuAction::SetTheme(name) => {
-            state.theme = UiTheme::by_name(&name);
-            let theme_syn = state.theme.syntax_theme_name.clone();
-            for doc in &mut state.documents {
-                doc.update_theme(&theme_syn);
-            }
-            state.set_status(format!("Theme: {}", state.theme.name));
+            state.set_theme(&name);
             UiRequest::None
         }
         MenuAction::OpenPalette(mode) => {

@@ -1,3 +1,5 @@
+use editor_core::cells::{end_vcol, Cells};
+use editor_core::wrap::WrapIndex;
 use editor_core::{Document, EditorState};
 
 use crate::canvas::Rect;
@@ -57,6 +59,8 @@ pub struct UiLayout {
 
     pub tab_bar: Rect,
     pub tab_rects: Vec<(usize, Rect, Rect)>, // (tab_idx, full_rect, close_btn_rect)
+    /// The part of the tab bar that shows tabs; they are scrolled when they don't all fit.
+    pub tabs_view: Rect,
     pub new_tab_btn: Rect,
 
     pub gutter: Rect,
@@ -81,6 +85,43 @@ pub struct UiLayout {
 
     pub total_visual_rows: usize,
     pub wrap_cols: usize,
+}
+
+/// Sizes of the tab bar for a number of tabs, in pixels.
+struct TabMetrics {
+    tab_w: i32,
+    view_w: i32,
+    max_scroll: i32,
+}
+
+fn tab_metrics(count: usize, width: i32, scale: f32) -> TabMetrics {
+    let px = |logical: f32| (logical * scale).round() as i32;
+    let count = count.max(1) as i32;
+    let view_w = (width - px(32.0) - px(8.0)).max(px(95.0));
+    let tab_w = (view_w / count).clamp(px(95.0), px(210.0));
+    TabMetrics {
+        tab_w,
+        view_w,
+        max_scroll: (tab_w * count - view_w).max(0),
+    }
+}
+
+/// Scroll the tab bar by `delta` pixels, as far as there are tabs.
+pub fn scroll_tabs(state: &mut EditorState, width: i32, scale: f32, delta: f32) {
+    let max = tab_metrics(state.documents.len(), width, scale).max_scroll as f32;
+    state.tab_scroll = (state.tab_scroll + delta).clamp(0.0, max);
+}
+
+/// Scroll the tab bar just far enough to show the whole active tab.
+pub fn scroll_to_active_tab(state: &mut EditorState, width: i32, scale: f32) {
+    let m = tab_metrics(state.documents.len(), width, scale);
+    let left = (m.tab_w * state.active_tab as i32) as f32;
+    let right_edge = left + (m.tab_w - m.view_w) as f32;
+    state.tab_scroll = state
+        .tab_scroll
+        .min(left)
+        .max(right_edge)
+        .clamp(0.0, m.max_scroll as f32);
 }
 
 impl UiLayout {
@@ -220,6 +261,7 @@ impl UiLayout {
         let body_h = (body_bottom - body_top).max(0);
 
         let doc = state.active_doc();
+        let eol_pill_w = if doc.mixed_line_endings { 66.0 } else { 46.0 };
         let gutter_w = if state.settings.show_line_numbers {
             let digits = doc.buffer.len_lines().max(1).to_string().len().max(3);
             ((digits as f32) * char_width).ceil() as i32 + l.px(24.0)
@@ -243,15 +285,17 @@ impl UiLayout {
             .max(10.0) as usize;
 
         // Compute tabs layout
-        let tab_min_w = l.px(95.0);
-        let tab_max_w = l.px(210.0);
         let new_btn_w = l.px(32.0);
-        let avail_tab_w = (width - new_btn_w - l.px(8.0)).max(tab_min_w);
-        let count = state.documents.len().max(1) as i32;
-        let tab_w = (avail_tab_w / count).clamp(tab_min_w, tab_max_w);
+        let TabMetrics {
+            tab_w,
+            view_w,
+            max_scroll,
+        } = tab_metrics(state.documents.len(), width, scale);
         let close_sz = l.px(18.0);
 
-        let mut tx = l.px(4.0);
+        let tabs_x = l.px(4.0);
+        l.tabs_view = Rect::new(tabs_x, l.tab_bar.y, view_w, tab_h);
+        let mut tx = tabs_x - (state.tab_scroll.round() as i32).clamp(0, max_scroll);
         for idx in 0..state.documents.len() {
             let r = Rect::new(
                 tx,
@@ -269,7 +313,7 @@ impl UiLayout {
             tx += tab_w;
         }
         l.new_tab_btn = Rect::new(
-            tx + l.px(2.0),
+            tx.min(l.tabs_view.right()) + l.px(2.0),
             l.tab_bar.y + l.px(5.0),
             new_btn_w - l.px(4.0),
             tab_h - l.px(9.0),
@@ -346,7 +390,7 @@ impl UiLayout {
                 StatusPillId::Encoding,
                 doc.encoding_label().chars().count().max(5) as f32 * 7.5 + 20.0,
             ),
-            (StatusPillId::LineEnding, 46.0),
+            (StatusPillId::LineEnding, eol_pill_w),
             (StatusPillId::Indent, 84.0),
             (StatusPillId::InputMode, 42.0),
         ];
@@ -504,12 +548,22 @@ impl UiLayout {
             let last_row = count_visual_rows(doc, self.wrap_cols).saturating_sub(1);
             let rows = build_visual_rows(doc, self.wrap_cols, visual_row_idx.min(last_row), 1);
             if let Some(vr) = rows.first() {
-                let col = (vr.start_col + visual_col).min(vr.end_col);
-                (vr.doc_line, col)
+                let text = doc.buffer.line_slice_chars(
+                    vr.doc_line,
+                    vr.start_col,
+                    vr.end_col - vr.start_col,
+                );
+                let col = visual_col_to_char_col(&text, visual_col, doc.tab_size);
+                (vr.doc_line, vr.start_col + col)
             } else {
                 (0, 0)
             }
         }
+    }
+
+    /// Width of the text of an unwrapped line.
+    pub fn line_width_px(&self, doc: &Document, line: usize) -> f32 {
+        end_vcol(&doc.buffer.line_text_no_eol(line), 0, doc.tab_size) as f32 * self.char_width
     }
 
     /// Ensure the primary cursor of the active document is visible inside the viewport.
@@ -535,7 +589,7 @@ impl UiLayout {
 
         if !doc.word_wrap {
             let line_text = doc.buffer.line_slice_chars(line, 0, col);
-            let visual_col = char_col_to_visual_col(&line_text, col, doc.tab_size);
+            let visual_col = end_vcol(&line_text, 0, doc.tab_size);
             let cursor_x = (visual_col as f32) * self.char_width;
             let view_w = (self.editor.w - self.px(24.0)).max(20) as f32;
             let margin_x = self.char_width * 4.0;
@@ -550,41 +604,31 @@ impl UiLayout {
     }
 }
 
-pub fn char_col_to_visual_col(line_prefix: &str, _char_col: usize, tab_size: usize) -> usize {
-    let mut vcol = 0usize;
-    for ch in line_prefix.chars() {
-        if ch == '\t' {
-            vcol += tab_size - (vcol % tab_size);
-        } else {
-            vcol += 1;
+/// Char column in `line` closest to screen column `target_vcol`.
+pub fn visual_col_to_char_col(line: &str, target_vcol: usize, tab_size: usize) -> usize {
+    let mut end = 0;
+    for c in Cells::new(line, 0, tab_size) {
+        if c.vcol + c.width / 2 >= target_vcol {
+            return c.char_start;
         }
+        end = c.char_start + c.char_len;
     }
-    vcol
+    end
 }
 
-pub fn visual_col_to_char_col(line: &str, target_vcol: usize, tab_size: usize) -> usize {
-    let mut vcol = 0usize;
-    for (ci, ch) in line.chars().enumerate() {
-        let step = if ch == '\t' {
-            tab_size - (vcol % tab_size)
-        } else {
-            1
-        };
-        if vcol + step / 2 >= target_vcol {
-            return ci;
-        }
-        vcol += step;
-    }
-    line.chars().count()
+/// The wrap index of `doc`, up to date for `wrap_cols`.
+fn wrap_index(doc: &Document, wrap_cols: usize) -> std::cell::Ref<'_, WrapIndex> {
+    doc.wrap_index
+        .borrow_mut()
+        .update(doc.buffer.rope(), wrap_cols, doc.tab_size);
+    doc.wrap_index.borrow()
 }
 
 pub fn count_visual_rows(doc: &Document, wrap_cols: usize) -> usize {
     if !doc.word_wrap || wrap_cols == 0 {
         return doc.buffer.len_lines().max(1);
     }
-    doc.wrap_index
-        .borrow_mut()
-        .total_rows(doc.buffer.rope(), wrap_cols)
+    wrap_index(doc, wrap_cols).total_rows()
 }
 
 pub fn visual_row_of_line_col(
@@ -593,12 +637,7 @@ pub fn visual_row_of_line_col(
     target_line: usize,
     target_col: usize,
 ) -> usize {
-    let w = wrap_cols.max(1);
-    let first = doc
-        .wrap_index
-        .borrow_mut()
-        .first_row_of_line(doc.buffer.rope(), w, target_line);
-    first + (target_col / w)
+    wrap_index(doc, wrap_cols).row_of(target_line, target_col)
 }
 
 /// Up to `count` wrapped rows starting at visual row `first_row`.
@@ -608,17 +647,15 @@ pub fn build_visual_rows(
     first_row: usize,
     count: usize,
 ) -> Vec<VisualRow> {
-    let w = wrap_cols.max(1);
-    let mut index = doc.wrap_index.borrow_mut();
-    if first_row >= index.total_rows(doc.buffer.rope(), w) {
+    let index = wrap_index(doc, wrap_cols);
+    if first_row >= index.total_rows() {
         return Vec::new();
     }
-    let (mut line, segment) = index.line_at_row(doc.buffer.rope(), w, first_row);
-    let mut start = segment * w;
+    let (mut line, mut segment) = index.line_at_row(first_row);
     let mut out = Vec::with_capacity(count);
     while out.len() < count && line < doc.buffer.len_lines() {
         let len = doc.buffer.line_len_chars_no_eol(line);
-        let end = (start + w).min(len);
+        let (start, end) = index.segment_cols(line, segment, len);
         out.push(VisualRow {
             doc_line: line,
             start_col: start,
@@ -626,32 +663,40 @@ pub fn build_visual_rows(
             is_continuation: start > 0,
         });
         if end < len {
-            start = end;
+            segment += 1;
         } else {
             line += 1;
-            start = 0;
+            segment = 0;
         }
     }
     out
 }
 
-/// Expand tabs to spaces for display rendering and return the display string + char-to-byte map.
-pub fn expand_tabs_for_display(text: &str, tab_size: usize) -> String {
-    if !text.contains('\t') {
+/// `text` as it is drawn when it starts at screen column `vcol`: tabs become spaces, and characters
+/// the text engine would treat as line breaks become blanks of the same byte length.
+pub fn expand_tabs_for_display(text: &str, vcol: usize, tab_size: usize) -> String {
+    let breaks_line = |c: char| {
+        matches!(
+            c,
+            '\r' | '\x0b' | '\x0c' | '\x1c'..='\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        )
+    };
+    if !text.contains(|c| c == '\t' || breaks_line(c)) {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len() + 16);
-    let mut vcol = 0usize;
-    for ch in text.chars() {
-        if ch == '\t' {
-            let spaces = tab_size - (vcol % tab_size);
-            for _ in 0..spaces {
-                out.push(' ');
+    for cell in Cells::new(text, vcol, tab_size) {
+        if cell.text == "\t" {
+            out.extend(std::iter::repeat_n(' ', cell.width));
+            continue;
+        }
+        for c in cell.text.chars() {
+            match c.len_utf8() {
+                _ if !breaks_line(c) => out.push(c),
+                1 => out.push(' '),
+                2 => out.push('\u{a0}'),
+                _ => out.push('\u{2002}'),
             }
-            vcol += spaces;
-        } else {
-            out.push(ch);
-            vcol += 1;
         }
     }
     out
@@ -661,6 +706,48 @@ pub fn expand_tabs_for_display(text: &str, tab_size: usize) -> String {
 mod wrap_tests {
     use super::*;
     use editor_core::EditorState;
+
+    #[test]
+    fn wrapped_tabs_and_wide_characters_stay_inside_the_window() {
+        editor_core::test_support::isolate_config_dir();
+        let mut state = EditorState::new_with_options(&[], false);
+        let doc = state.active_doc_mut();
+        doc.word_wrap = true;
+        let text = "\tx".repeat(40) + &"\u{6f22}".repeat(50);
+        doc.insert_text(&text, None);
+        let mut col = 0;
+        let rows = build_visual_rows(doc, 21, 0, 1000);
+        for r in &rows {
+            assert_eq!(r.start_col, col);
+            col = r.end_col;
+            let t = doc
+                .buffer
+                .line_slice_chars(0, r.start_col, r.end_col - r.start_col);
+            assert!(end_vcol(&t, 0, doc.tab_size) <= 21);
+        }
+        assert_eq!(col, text.chars().count());
+        assert_eq!(rows.len(), count_visual_rows(doc, 21));
+        // Changing the tab size wraps again
+        doc.tab_size = 2;
+        assert!(count_visual_rows(doc, 21) < rows.len());
+    }
+
+    #[test]
+    fn the_active_tab_and_new_tab_button_stay_visible() {
+        editor_core::test_support::isolate_config_dir();
+        let mut state = EditorState::new_with_options(&[], false);
+        for _ in 0..30 {
+            state.new_tab();
+        }
+        for active in [30, 0, 17] {
+            state.select_tab(active);
+            scroll_to_active_tab(&mut state, 1180, 1.0);
+            let l = UiLayout::compute(&state, &MenuState::default(), 1180, 760, 1.0, 8.4);
+            let tab = l.tab_rects[active].1;
+            assert!(tab.x >= l.tabs_view.x && tab.right() <= l.tabs_view.right());
+            assert!(l.new_tab_btn.x >= l.tabs_view.right() && l.new_tab_btn.right() <= 1180);
+        }
+    }
 
     /// The straightforward full scan that the cached index must agree with.
     fn expected_rows(doc: &Document, w: usize) -> Vec<(usize, usize, usize)> {

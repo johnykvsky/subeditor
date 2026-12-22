@@ -306,13 +306,21 @@ impl EditorState {
 
         if let Some(idx) = on_match {
             let m = self.find.matches[idx];
-            let matched = self.active_doc().buffer.slice_to_string(m.start, m.end);
-            match search::compute_replacement(
-                &matched,
+            let scopes = if self.find.options.in_selection {
+                self.find.scope_ranges.as_deref()
+            } else {
+                None
+            };
+            match search::compute_replacements(
+                &self.active_doc().buffer,
+                &[m],
                 &self.find.find_input.text,
                 &self.find.replace_input.text,
                 &self.find.options,
-            ) {
+                scopes,
+            )
+            .map(|mut reps| reps.remove(0))
+            {
                 Ok(rep) => {
                     self.active_doc_mut().apply_edits_atomic(
                         vec![(m.start, m.end, rep)],
@@ -358,12 +366,13 @@ impl EditorState {
                 return;
             }
         };
-        let replacements = match search::compute_replacements_batch(
+        let replacements = match search::compute_replacements(
             &self.active_doc().buffer,
             &matches,
             &self.find.find_input.text,
             &self.find.replace_input.text,
             &self.find.options,
+            scopes,
         ) {
             Ok(r) => r,
             Err(e) => {

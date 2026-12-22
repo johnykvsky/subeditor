@@ -3,6 +3,7 @@ name = "subnotepad"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "subnotepad"
@@ -17,7 +18,8 @@ winit = "0.30"
 softbuffer = "0.4"
 cosmic-text = "0.19"
 rfd = "0.18"
-arboard = "3"
+# Native Wayland clipboard; without it, copy and paste need XWayland
+arboard = { version = "3", features = ["wayland-data-control"] }
 notify = "9"
 clap = { version = "4", features = ["derive"] }
 

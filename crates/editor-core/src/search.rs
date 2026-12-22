@@ -70,14 +70,22 @@ impl CompiledQuery {
                 }
                 let mut fb = fancy_regex::RegexBuilder::new(&pattern);
                 fb.case_insensitive(!options.case_sensitive);
+                fb.multi_line(true);
                 fb.build().map(Self::Fancy).map_err(|e| e.to_string())
             }
         }
     }
 
-    fn find_byte_ranges(&self, haystack: &str, max_matches: usize) -> Vec<(usize, usize)> {
+    fn find_byte_ranges(
+        &self,
+        haystack: &str,
+        max_matches: usize,
+    ) -> Result<Vec<(usize, usize)>, String> {
         self.find_byte_ranges_cancellable(haystack, max_matches, &|| false)
-            .unwrap_or_default()
+            .map_err(|e| match e {
+                CancellableSearchError::Regex(e) => e,
+                CancellableSearchError::Cancelled => "search cancelled".into(),
+            })
     }
 
     fn find_byte_ranges_cancellable(
@@ -104,11 +112,11 @@ impl CompiledQuery {
                     if (i & 63) == 0 && is_cancelled() {
                         return Err(CancellableSearchError::Cancelled);
                     }
-                    if let Ok(m) = res {
-                        out.push((m.start(), m.end()));
-                        if out.len() >= max_matches {
-                            break;
-                        }
+                    // E.g. the backtracking limit: an incomplete list must not pass for all matches
+                    let m = res.map_err(|e| CancellableSearchError::Regex(e.to_string()))?;
+                    out.push((m.start(), m.end()));
+                    if out.len() >= max_matches {
+                        break;
                     }
                 }
             }
@@ -116,43 +124,44 @@ impl CompiledQuery {
         Ok(out)
     }
 
+    /// Replacement text for the match at bytes `start..end` of `haystack`. Groups are captured in
+    /// place, because lookarounds, `^` and `\b` depend on the text around the match.
     fn expand_replacement(
         &self,
-        matched: &str,
+        haystack: &str,
+        (start, end): (usize, usize),
         replace_with: &str,
         options: &SearchOptions,
-    ) -> String {
+    ) -> Result<String, String> {
         let raw = if !options.regex {
             replace_with.to_string()
         } else {
-            let expanded_template = unescape_regex_replacement(replace_with);
-            match self {
-                Self::Standard(re) => {
-                    if let Some(caps) = re.captures(matched) {
-                        let mut dst = String::new();
-                        caps.expand(&expanded_template, &mut dst);
-                        dst
-                    } else {
-                        expanded_template
-                    }
-                }
-                Self::Fancy(re) => {
-                    if let Ok(Some(caps)) = re.captures(matched) {
-                        let mut dst = String::new();
-                        caps.expand(&expanded_template, &mut dst);
-                        dst
-                    } else {
-                        expanded_template
-                    }
-                }
+            let template = unescape_regex_replacement(replace_with);
+            let mut dst = String::new();
+            let found = match self {
+                Self::Standard(re) => re.captures_at(haystack, start).map(|caps| {
+                    caps.expand(&template, &mut dst);
+                    caps.get_match().range()
+                }),
+                Self::Fancy(re) => re
+                    .captures_from_pos(haystack, start)
+                    .map_err(|e| e.to_string())?
+                    .and_then(|caps| {
+                        caps.expand(&template, &mut dst);
+                        caps.get(0).map(|m| m.start()..m.end())
+                    }),
+            };
+            if found != Some(start..end) {
+                return Err("the text no longer matches the search".into());
             }
+            dst
         };
 
-        if options.preserve_case {
-            apply_preserve_case(matched, &raw)
+        Ok(if options.preserve_case {
+            apply_preserve_case(&haystack[start..end], &raw)
         } else {
             raw
-        }
+        })
     }
 }
 
@@ -295,7 +304,7 @@ pub fn find_all_with_limit(
             if remaining == 0 {
                 break;
             }
-            for (bs, be) in compiled.find_byte_ranges(&slice_str, remaining) {
+            for (bs, be) in compiled.find_byte_ranges(&slice_str, remaining)? {
                 let cs = buffer.byte_to_char(base_byte + bs);
                 let ce = buffer.byte_to_char(base_byte + be);
                 results.push(SearchMatch { start: cs, end: ce });
@@ -305,7 +314,7 @@ pub fn find_all_with_limit(
     }
 
     let text = buffer.to_string_full();
-    let byte_ranges = compiled.find_byte_ranges(&text, limit);
+    let byte_ranges = compiled.find_byte_ranges(&text, limit)?;
     let mut results = Vec::with_capacity(byte_ranges.len());
     for (bs, be) in byte_ranges {
         results.push(SearchMatch {
@@ -528,33 +537,54 @@ pub fn find_all_in_rope_cancellable(
     Ok(results)
 }
 
-/// Compute replacement string for a specific matched slice.
-pub fn compute_replacement(
-    matched: &str,
-    query: &str,
-    replace_with: &str,
-    options: &SearchOptions,
-) -> Result<String, String> {
-    let compiled = CompiledQuery::compile(query, options)?;
-    Ok(compiled.expand_replacement(matched, replace_with, options))
-}
-
-/// Compute replacements for a batch of matches in one compiled pass.
-pub fn compute_replacements_batch(
+/// Compute the replacement for each of `matches`, which must come from [`find_all`] (or
+/// [`find_all_with_limit`]) with the same query, options and `scopes`.
+pub fn compute_replacements(
     buffer: &TextBuffer,
     matches: &[SearchMatch],
     query: &str,
     replace_with: &str,
     options: &SearchOptions,
+    scopes: Option<&[(usize, usize)]>,
 ) -> Result<Vec<String>, String> {
     let compiled = CompiledQuery::compile(query, options)?;
-    Ok(matches
-        .iter()
-        .map(|m| {
-            let text = buffer.slice_to_string(m.start, m.end);
-            compiled.expand_replacement(&text, replace_with, options)
-        })
-        .collect())
+    // Only regexes look beyond the match itself
+    if !options.regex {
+        return matches
+            .iter()
+            .map(|m| {
+                let text = buffer.slice_to_string(m.start, m.end);
+                compiled.expand_replacement(&text, (0, text.len()), replace_with, options)
+            })
+            .collect();
+    }
+
+    // Expand against exactly the text that was searched
+    let whole = [(0, buffer.len_chars())];
+    let ranges = scopes.unwrap_or(&whole);
+    let mut out = Vec::with_capacity(matches.len());
+    let mut todo = matches.iter().peekable();
+    for &(start, end) in ranges {
+        if !todo
+            .peek()
+            .is_some_and(|m| m.start >= start && m.end <= end)
+        {
+            continue;
+        }
+        let text = buffer.slice_to_string(start, end);
+        let base = buffer.char_to_byte(start);
+        while let Some(m) = todo.next_if(|m| m.start >= start && m.end <= end) {
+            let span = (
+                buffer.char_to_byte(m.start) - base,
+                buffer.char_to_byte(m.end) - base,
+            );
+            out.push(compiled.expand_replacement(&text, span, replace_with, options)?);
+        }
+    }
+    if todo.next().is_some() {
+        return Err("a match lies outside the searched text".into());
+    }
+    Ok(out)
 }
 
 /// Find index of next match at or after `from_char` (or strictly after if `strict`).
@@ -648,8 +678,9 @@ mod tests {
         };
         let matches = find_all(&buf, r"foo_(\d+)", &opts, None).unwrap();
         assert_eq!(matches.len(), 2);
-        let rep = compute_replacement("foo_1", r"foo_(\d+)", r"baz_\1", &opts).unwrap();
-        assert_eq!(rep, "baz_1");
+        let reps =
+            compute_replacements(&buf, &matches, r"foo_(\d+)", r"baz_\1", &opts, None).unwrap();
+        assert_eq!(reps, ["baz_1", "baz_3"]);
     }
 
     #[test]

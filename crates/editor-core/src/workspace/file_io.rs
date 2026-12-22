@@ -279,7 +279,8 @@ impl EditorState {
             return Err("Buffer has no file on disk".into());
         };
         if self.should_load_async(&path) {
-            self.start_async_load(idx, path, AsyncLoadKind::Reload, None);
+            let chosen = self.documents[idx].chosen_encoding;
+            self.start_async_load(idx, path, AsyncLoadKind::Reload, chosen);
             return Ok("Reloading from disk...".into());
         }
         self.documents[idx].reload_from_disk(settings)

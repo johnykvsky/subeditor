@@ -9,6 +9,8 @@ members = [
 version = "0.0.6"
 edition = "2021"
 license = "MIT"
+# Needed by rfd; CI checks that this version still builds
+rust-version = "1.92"
 
 [workspace.lints.clippy]
 # Rendering and worker-spawn functions take their context explicitly

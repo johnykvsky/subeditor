@@ -3,10 +3,14 @@ name = "editor-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
-ropey = "1"
+# Without `unicode_lines`: only `\n` ends a line (line endings are normalized on load), so line
+# numbers match other tools when a file contains form feeds or Unicode separators
+ropey = { version = "1", default-features = false, features = ["simd"] }
 unicode-segmentation = "1"
+unicode-width = "0.2"
 encoding_rs = "0.8"
 chardetng = "1"
 regex = "1"

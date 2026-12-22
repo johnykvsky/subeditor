@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ropey::Rope;
 
@@ -183,6 +183,17 @@ pub struct Document {
     decode_lossy_warned: Option<u64>,
     /// Disk mtime already reported by `check_external_change`.
     noticed_mtime: Option<SystemTime>,
+    /// Encoding the user picked for this file; reloads use it instead of detecting again.
+    pub chosen_encoding: Option<EncodingId>,
+    /// The file on disk mixes line ending styles; saving writes `line_ending` everywhere.
+    pub mixed_line_endings: bool,
+    /// When the file was first seen missing from disk.
+    missing_since: Option<Instant>,
+    /// The missing file has been reported, once per disappearance.
+    missing_reported: bool,
+    /// Undo state that was unmodified when the file went missing. If the file comes back while
+    /// still at that state, the document counts as unmodified again.
+    clean_when_missing: Option<u64>,
     pub scroll_y: f32,
     pub scroll_x: f32,
     pub version: u64,
@@ -225,6 +236,11 @@ impl Document {
             decode_lossy: false,
             decode_lossy_warned: None,
             noticed_mtime: None,
+            chosen_encoding: None,
+            mixed_line_endings: false,
+            missing_since: None,
+            missing_reported: false,
+            clean_when_missing: None,
             wrap_index: RefCell::default(),
             scroll_y: 0.0,
             scroll_x: 0.0,
@@ -263,10 +279,23 @@ impl Document {
         syntax_mgr: &SyntaxManager,
         theme_syntax_name: &str,
     ) -> io::Result<Self> {
-        let payload = load_blocking(&path, None, settings).map_err(io::Error::from)?;
+        Self::open_with_encoding(id, path, None, settings, syntax_mgr, theme_syntax_name)
+    }
+
+    /// Like `open_from_path`, decoding as `encoding` when the user has chosen one.
+    pub(crate) fn open_with_encoding(
+        id: u64,
+        path: PathBuf,
+        encoding: Option<EncodingId>,
+        settings: &Settings,
+        syntax_mgr: &SyntaxManager,
+        theme_syntax_name: &str,
+    ) -> io::Result<Self> {
+        let payload = load_blocking(&path, encoding, settings).map_err(io::Error::from)?;
         let syntax = Self::initial_syntax(settings, syntax_mgr, Some(&path), &payload);
         let mut doc = Self::new_untitled(id, settings, theme_syntax_name);
         doc.file_path = Some(path);
+        doc.chosen_encoding = encoding;
         doc.apply_load(payload, AsyncLoadKind::InitialOpen, settings);
         doc.set_syntax(syntax, theme_syntax_name);
         Ok(doc)
@@ -305,7 +334,12 @@ impl Document {
             self.history.clear();
         }
         self.encoding = p.encoding;
+        if let AsyncLoadKind::ReopenWithEncoding(enc) = kind {
+            self.chosen_encoding = Some(enc);
+        }
         self.line_ending = p.line_ending;
+        self.mixed_line_endings = p.mixed_line_endings;
+        self.forget_missing();
         self.decode_lossy = p.had_decode_errors;
         self.decode_lossy_warned = None;
         self.disk_size_bytes = p.disk_size_bytes;
@@ -360,14 +394,19 @@ impl Document {
                 self.display_title()
             );
         }
+        let eol = self.line_ending.display_name();
         format!(
-            "Opened {} ({enc}, {}{})",
+            "Opened {} ({enc}, {eol}{}){}",
             self.display_title(),
-            self.line_ending.display_name(),
             if self.is_large_file {
                 ", Large File Mode"
             } else {
                 ""
+            },
+            if self.mixed_line_endings {
+                format!(": mixed line endings, saving converts them all to {eol}")
+            } else {
+                String::new()
             }
         )
     }
@@ -397,6 +436,15 @@ impl Document {
         }
     }
 
+    /// Line ending name for the status bar, flagged when the file mixes several.
+    pub fn line_ending_label(&self) -> String {
+        if self.mixed_line_endings {
+            format!("{} \u{26A0}", self.line_ending.display_name())
+        } else {
+            self.line_ending.display_name().to_string()
+        }
+    }
+
     pub fn set_syntax(&mut self, syntax_name: String, theme_syntax_name: &str) {
         self.syntax_name = syntax_name.clone();
         self.syntax_cache
@@ -423,12 +471,12 @@ impl Document {
         Ok(self.apply_load(payload, AsyncLoadKind::ReopenWithEncoding(enc), settings))
     }
 
-    /// Reload file from disk using auto-detected encoding.
+    /// Reload file from disk, in the encoding the user chose or else the detected one.
     pub fn reload_from_disk(&mut self, settings: &Settings) -> Result<String, String> {
         let Some(path) = self.file_path.clone() else {
             return Err("Buffer has no file on disk".into());
         };
-        let payload = load_blocking(&path, None, settings)
+        let payload = load_blocking(&path, self.chosen_encoding, settings)
             .map_err(|e| format!("Failed to reload: {}", io::Error::from(e)))?;
         Ok(self.apply_load(payload, AsyncLoadKind::Reload, settings))
     }
@@ -501,6 +549,46 @@ impl Document {
             }
         }
         false
+    }
+
+    /// Record whether the file still exists (`None`: it doesn't) and when it was modified;
+    /// `true` when there is something new to tell the user. A file has to stay missing for a
+    /// moment, since many programs replace files by deleting and recreating them. The text of a
+    /// deleted file then exists only here, so the document becomes modified.
+    pub fn note_disk_state(&mut self, mtime: Option<SystemTime>) -> bool {
+        const MISSING_GRACE: Duration = Duration::from_secs(1);
+        if let Some(mtime) = mtime {
+            if self.clean_when_missing == Some(self.history.current_state_id()) {
+                self.history.mark_saved();
+            }
+            self.forget_missing();
+            return self.note_disk_mtime(mtime);
+        }
+        // No known mtime: a new file that was never written
+        if self.last_mtime.is_none() || self.missing_reported {
+            return false;
+        }
+        let since = *self.missing_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < MISSING_GRACE {
+            return false;
+        }
+        self.missing_reported = true;
+        if !self.is_dirty() {
+            self.clean_when_missing = Some(self.history.current_state_id());
+            self.history.mark_dirty_always();
+        }
+        true
+    }
+
+    /// The file was reported missing and hasn't been saved or seen since.
+    pub fn is_missing_on_disk(&self) -> bool {
+        self.missing_reported
+    }
+
+    fn forget_missing(&mut self) {
+        self.missing_since = None;
+        self.missing_reported = false;
+        self.clean_when_missing = None;
     }
 
     /// Refuse the first save over a file that changed on disk since we loaded or saved it.
@@ -632,7 +720,12 @@ impl Document {
         match result {
             Ok(meta) => {
                 self.history.complete_async_save(t.state_id);
+                if self.encoding != t.encoding {
+                    self.chosen_encoding = Some(t.encoding);
+                }
                 self.encoding = t.encoding;
+                let converted_eol = std::mem::take(&mut self.mixed_line_endings);
+                self.forget_missing();
                 self.disk_size_bytes = meta.bytes_written;
                 self.last_mtime = meta.mtime;
                 self.externally_modified = false;
@@ -650,9 +743,14 @@ impl Document {
                     )
                 } else {
                     format!(
-                        "Saved ({}, {})",
+                        "Saved ({}, {}{})",
                         t.encoding.short_name(),
-                        t.line_ending.display_name()
+                        t.line_ending.display_name(),
+                        if converted_eol {
+                            ", mixed line endings converted"
+                        } else {
+                            ""
+                        }
                     )
                 })
             }
@@ -705,8 +803,10 @@ impl Document {
     }
 
     pub fn set_line_ending(&mut self, eol: LineEnding) {
-        if self.line_ending != eol {
+        // Choosing the main one of several mixed line endings converts the others
+        if self.line_ending != eol || self.mixed_line_endings {
             self.line_ending = eol;
+            self.mixed_line_endings = false;
             self.history.mark_dirty_always();
         }
     }

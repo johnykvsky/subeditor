@@ -30,6 +30,8 @@ pub struct LoadedFilePayload {
     pub mtime: Option<SystemTime>,
     pub detected_indent: Option<(bool, usize)>,
     pub head_sample: String,
+    /// The file mixes `LF`, `CRLF` or `CR`; saving writes `line_ending` everywhere.
+    pub mixed_line_endings: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -85,8 +87,9 @@ pub enum AsyncEvent {
         result: Result<SavedFileMeta, String>,
     },
     SessionSaved(SessionJobResult),
-    /// Modification times of open files, as `(doc_id, mtime)`; unreadable files are left out.
-    DiskMtimes(Vec<(u64, SystemTime)>),
+    /// Modification times of open files, as `(doc_id, mtime)`: `None` when the file doesn't
+    /// exist. Files that can't be checked are left out.
+    DiskMtimes(Vec<(u64, Option<SystemTime>)>),
     SearchCompleted {
         generation: u64,
         doc_id: u64,
@@ -180,10 +183,13 @@ impl StreamingEolNormalizer {
         self.builder.append(&self.scratch);
     }
 
-    fn finish(mut self, default_eol: LineEnding) -> (Rope, LineEnding) {
+    /// The text, its most common line ending, and whether it uses more than one kind.
+    fn finish(mut self, default_eol: LineEnding) -> (Rope, LineEnding, bool) {
         if self.pending_cr {
             self.cr += 1;
         }
+        let kinds = [self.crlf, self.lf, self.cr];
+        let mixed = kinds.iter().filter(|&&n| n > 0).count() > 1;
         let detected = if self.crlf == 0 && self.lf == 0 && self.cr == 0 {
             default_eol
         } else if self.crlf >= self.lf && self.crlf >= self.cr {
@@ -193,7 +199,7 @@ impl StreamingEolNormalizer {
         } else {
             LineEnding::Cr
         };
-        (self.builder.finish(), detected)
+        (self.builder.finish(), detected, mixed)
     }
 }
 
@@ -291,12 +297,14 @@ where
         StreamDecodeAttempt::Completed {
             rope,
             line_ending,
+            mixed_eol,
             had_errors,
             bytes_read,
         } => Ok(finalize_loaded_payload(
             rope,
             initial_enc,
             line_ending,
+            mixed_eol,
             had_errors,
             bytes_read.max(total_bytes),
             mtime,
@@ -342,12 +350,14 @@ where
                 StreamDecodeAttempt::Completed {
                     rope,
                     line_ending,
+                    mixed_eol,
                     had_errors,
                     bytes_read,
                 } => Ok(finalize_loaded_payload(
                     rope,
                     retry_enc,
                     line_ending,
+                    mixed_eol,
                     had_errors,
                     bytes_read.max(total_bytes),
                     mtime,
@@ -364,6 +374,7 @@ pub(crate) fn finalize_loaded_payload(
     rope: Rope,
     encoding: EncodingId,
     line_ending: LineEnding,
+    mixed_line_endings: bool,
     had_decode_errors: bool,
     disk_size_bytes: u64,
     mtime: Option<SystemTime>,
@@ -388,6 +399,7 @@ pub(crate) fn finalize_loaded_payload(
         mtime,
         detected_indent,
         head_sample,
+        mixed_line_endings,
     }
 }
 
@@ -395,6 +407,7 @@ enum StreamDecodeAttempt {
     Completed {
         rope: Rope,
         line_ending: LineEnding,
+        mixed_eol: bool,
         had_errors: bool,
         bytes_read: u64,
     },
@@ -564,10 +577,11 @@ where
         }
     }
 
-    let (rope, line_ending) = norm.finish(default_eol);
+    let (rope, line_ending, mixed_eol) = norm.finish(default_eol);
     Ok(StreamDecodeAttempt::Completed {
         rope,
         line_ending,
+        mixed_eol,
         had_errors,
         bytes_read,
     })
@@ -1158,8 +1172,28 @@ fn stream_rope_into_file(
 
     writer.flush()?;
     let inner = writer.into_inner().map_err(|e| e.into_error())?;
-    let _ = inner.sync_data();
+    sync_to_disk(&inner)?;
     Ok((bytes_written, had_unrepresentable))
+}
+
+/// Flush `file` to the device. This is where a full disk or a failing network mount can first
+/// show up, so errors count as a failed save, except on files that can't be synced at all.
+fn sync_to_disk(file: &File) -> io::Result<()> {
+    match file.sync_data() {
+        Err(e) if !is_sync_unsupported(&e) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn is_sync_unsupported(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(
+        e.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS | libc::ENOTTY)
+    ) {
+        return true;
+    }
+    e.kind() == io::ErrorKind::Unsupported
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1282,15 +1316,21 @@ pub(crate) fn guard_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
+/// `Some(None)` when `path` doesn't exist, `None` when that can't be told.
+pub(crate) fn disk_mtime(path: &Path) -> Option<Option<SystemTime>> {
+    match fs::metadata(path).and_then(|m| m.modified()) {
+        Ok(t) => Some(Some(t)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
 /// Read the modification time of each file on a background thread.
 pub fn spawn_disk_check(files: Vec<(u64, PathBuf)>, sink: AsyncSink) {
     thread::spawn(move || {
         let mtimes = files
             .into_iter()
-            .filter_map(|(id, path)| {
-                let mtime = fs::metadata(path).and_then(|m| m.modified()).ok()?;
-                Some((id, mtime))
-            })
+            .filter_map(|(id, path)| Some((id, disk_mtime(&path)?)))
             .collect();
         sink(AsyncEvent::DiskMtimes(mtimes));
     });
@@ -1612,7 +1652,8 @@ mod tests {
         n.feed("a\r\nb\r");
         n.feed("\nc\rd\r");
         n.feed("e");
-        let (rope, eol) = n.finish(LineEnding::Lf);
+        let (rope, eol, mixed) = n.finish(LineEnding::Lf);
+        assert!(mixed);
         assert_eq!(rope.to_string(), "a\nb\nc\nd\ne");
         assert_eq!(eol, LineEnding::Crlf);
     }

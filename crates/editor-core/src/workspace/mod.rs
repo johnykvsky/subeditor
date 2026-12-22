@@ -1,13 +1,17 @@
 //! Editor state shared by the GUI: open documents, tabs, Find, palette, and background work.
 
 use std::collections::HashMap;
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::async_io::{AsyncEvent, AsyncLoadKind, AsyncSink, BackgroundSearchWorker};
-use crate::config::{config_dir, ensure_and_load_settings, Command, KeyStroke, Keymap, Settings};
+use crate::config::{
+    config_dir, create_private_dir, create_private_file, ensure_and_load_settings,
+    save_theme_setting, Command, KeyStroke, Keymap, Settings,
+};
 use crate::document::{CursorMove, Document};
 use crate::encoding::{EncodingId, LineEnding};
 use crate::search::{SearchMatch, SearchOptions};
@@ -414,6 +418,8 @@ pub enum UiRequest {
     OpenFileDialog,
     SaveAsDialog,
     CopyToClipboard(String),
+    /// Put the text on the clipboard and, only if that worked, call `finish_cut`.
+    CutToClipboard(String),
     PasteFromClipboard,
     OpenFolderInFileManager(PathBuf),
     Quit,
@@ -422,6 +428,7 @@ pub enum UiRequest {
 /// Single-instance IPC payload sent over Unix domain socket when opening files or piping stdin.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IpcOpenRequest {
+    #[serde(with = "ipc_paths")]
     pub files: Vec<(PathBuf, Option<usize>, Option<usize>)>,
     pub stdin_bytes: Option<Vec<u8>>,
     #[serde(default)]
@@ -437,6 +444,108 @@ impl IpcOpenRequest {
 
     pub fn from_json_line(line: &str) -> Result<Self, String> {
         serde_json::from_str(line.trim()).map_err(|e| e.to_string())
+    }
+
+    /// Send the request: a JSON line, then piped text as raw bytes (`stdin_len` of them).
+    pub fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
+        let header = IpcHeader {
+            request: IpcOpenRequest {
+                files: self.files.clone(),
+                stdin_bytes: None,
+                wait: self.wait,
+            },
+            stdin_len: self.stdin_bytes.as_ref().map(|b| b.len() as u64),
+            ack: true,
+        };
+        serde_json::to_writer(&mut *w, &header)?;
+        w.write_all(b"\n")?;
+        if let Some(ref bytes) = self.stdin_bytes {
+            w.write_all(bytes)?;
+        }
+        w.flush()
+    }
+
+    /// Receive a request sent by `write_to`, and whether the sender waits for a reply. Versions
+    /// up to 0.0.6 put piped text into the JSON line and expect no reply.
+    pub fn read_from(r: &mut impl BufRead) -> io::Result<(Self, bool)> {
+        const MAX_HEADER_BYTES: u64 = 64 * 1024 * 1024;
+        let mut line = String::new();
+        r.by_ref().take(MAX_HEADER_BYTES).read_line(&mut line)?;
+        let IpcHeader {
+            mut request,
+            stdin_len,
+            ack,
+        } = serde_json::from_str(line.trim())?;
+        if let Some(len) = stdin_len {
+            let mut bytes = Vec::new();
+            r.take(len).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != len {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            request.stdin_bytes = Some(bytes);
+        }
+        Ok((request, ack))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct IpcHeader {
+    #[serde(flatten)]
+    request: IpcOpenRequest,
+    #[serde(default)]
+    stdin_len: Option<u64>,
+    #[serde(default)]
+    ack: bool,
+}
+
+/// File names as JSON strings, or as byte arrays when they aren't valid UTF-8.
+mod ipc_paths {
+    use std::path::PathBuf;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    type Target<P> = (P, Option<usize>, Option<usize>);
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum WirePath {
+        Text(String),
+        Bytes(Vec<u8>),
+    }
+
+    pub fn serialize<S: Serializer>(files: &[Target<PathBuf>], s: S) -> Result<S::Ok, S::Error> {
+        let wire: Vec<Target<WirePath>> = files
+            .iter()
+            .map(|(p, line, col)| {
+                let p = match p.to_str() {
+                    Some(text) => WirePath::Text(text.into()),
+                    None => WirePath::Bytes(p.as_os_str().as_encoded_bytes().to_vec()),
+                };
+                (p, *line, *col)
+            })
+            .collect();
+        wire.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Target<PathBuf>>, D::Error> {
+        Vec::<Target<WirePath>>::deserialize(d)?
+            .into_iter()
+            .map(|(p, line, col)| {
+                let p = match p {
+                    WirePath::Text(text) => PathBuf::from(text),
+                    #[cfg(unix)]
+                    WirePath::Bytes(b) => {
+                        use std::os::unix::ffi::OsStringExt;
+                        std::ffi::OsString::from_vec(b).into()
+                    }
+                    #[cfg(not(unix))]
+                    WirePath::Bytes(_) => {
+                        return Err(serde::de::Error::custom("unsupported file name"))
+                    }
+                };
+                Ok((p, line, col))
+            })
+            .collect()
     }
 }
 
@@ -476,6 +585,10 @@ pub struct EditorState {
     /// before discarding unsaved work.
     pub persists_session: bool,
     session_writer: session::SessionWriter,
+    /// Settings as last read from settings.json, without changes made since from the menus.
+    settings_on_disk: Settings,
+    /// How far the tab bar is scrolled to the right, in pixels.
+    pub tab_scroll: f32,
 }
 
 #[derive(Default)]
@@ -526,9 +639,13 @@ impl EditorState {
             mut active_tab,
             recent_files,
             deferred_loads,
+            warning,
+            keep_unknown_snapshots,
         } = restored;
 
-        let mut status_message = settings_err.or(keymap_err);
+        let mut status_message = warning.or(settings_err).or(keymap_err);
+        let mut session_writer = session::SessionWriter::default();
+        session_writer.keep_unknown_snapshots = keep_unknown_snapshots;
 
         // Open CLI files (with optional :line:col)
         for (raw_path, line, col) in cli_files {
@@ -593,6 +710,8 @@ impl EditorState {
         let mru_order = documents.iter().map(|d| d.id).collect();
 
         let mut state = Self {
+            settings_on_disk: settings.clone(),
+            tab_scroll: 0.0,
             settings,
             keymap,
             theme,
@@ -621,14 +740,15 @@ impl EditorState {
             next_request_id: 1,
             next_save_id: 1,
             persists_session: true,
-            session_writer: session::SessionWriter::default(),
+            session_writer,
         };
         if let Some(sink) = sink {
             state.set_async_sink(sink);
             for id in deferred_loads {
                 if let Some(idx) = state.documents.iter().position(|d| d.id == id) {
                     if let Some(path) = state.documents[idx].file_path.clone() {
-                        state.start_async_load(idx, path, AsyncLoadKind::InitialOpen, None);
+                        let chosen = state.documents[idx].chosen_encoding;
+                        state.start_async_load(idx, path, AsyncLoadKind::InitialOpen, chosen);
                     }
                 }
             }
@@ -696,7 +816,7 @@ impl EditorState {
             return Ok(Vec::new());
         }
         let dir = config_dir().join("recovery");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        create_private_dir(&dir).map_err(|e| e.to_string())?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -715,7 +835,7 @@ impl EditorState {
                 })
                 .collect();
             let path = dir.join(format!("{stamp}_{}_{name}", doc.id));
-            let result = std::fs::File::create(&path)
+            let result = create_private_file(&path)
                 .and_then(|f| doc.buffer.rope().write_to(std::io::BufWriter::new(f)));
             match result {
                 Ok(()) => written.push(path),
@@ -764,12 +884,47 @@ impl EditorState {
             || !self.documents.iter().any(Self::doc_needs_save_prompt)
     }
 
+    /// Switch the theme and remember it in settings.json.
+    pub fn set_theme(&mut self, name: &str) {
+        self.theme = UiTheme::by_name(name);
+        self.settings.theme = self.theme.name.to_string();
+        let theme_syn = self.theme.syntax_theme_name.clone();
+        for doc in &mut self.documents {
+            doc.update_theme(&theme_syn);
+        }
+        let theme = self.settings.theme.clone();
+        match save_theme_setting(&theme) {
+            Ok(()) => {
+                self.set_status(format!("Theme: {theme}"));
+                self.settings_on_disk.theme = theme;
+            }
+            Err(e) => self.set_status(format!("Theme: {theme} (not remembered: {e})")),
+        }
+    }
+
+    /// The cut text is on the clipboard: remove it from the document.
+    pub fn finish_cut(&mut self) {
+        self.active_doc_mut().cut_text();
+        self.find.invalidate();
+    }
+
+    /// settings.json or keymap.json was written. Does nothing when the contents are already in
+    /// effect (e.g. after `set_theme`), so options toggled from the menus aren't reset.
+    pub fn config_files_changed(&mut self) {
+        let (settings, s_err) = ensure_and_load_settings();
+        let (keymap, k_err) = Keymap::load_with_user_overrides();
+        if s_err.or(k_err).is_some() || settings != self.settings_on_disk || keymap != self.keymap {
+            self.reload_config();
+        }
+    }
+
     pub fn reload_config(&mut self) {
         let prev_syntax_enabled = self.settings.syntax_highlighting;
         let (new_settings, s_err) = ensure_and_load_settings();
         let (new_keymap, k_err) = Keymap::load_with_user_overrides();
         let new_theme = UiTheme::by_name(&new_settings.theme);
 
+        self.settings_on_disk = new_settings.clone();
         self.settings = new_settings;
         self.keymap = new_keymap;
         self.theme = new_theme;
@@ -824,16 +979,13 @@ impl EditorState {
         }
         let mtimes = files
             .into_iter()
-            .filter_map(|(id, p)| {
-                let mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok()?;
-                Some((id, mtime))
-            })
+            .filter_map(|(id, p)| Some((id, crate::async_io::disk_mtime(&p)?)))
             .collect();
         self.apply_disk_mtimes(mtimes)
     }
 
     /// Act on fresh disk timestamps. Returns `true` if any file changed.
-    fn apply_disk_mtimes(&mut self, mtimes: Vec<(u64, std::time::SystemTime)>) -> bool {
+    fn apply_disk_mtimes(&mut self, mtimes: Vec<(u64, Option<std::time::SystemTime>)>) -> bool {
         let mut any_changed = false;
         let settings = self.settings.clone();
         for (doc_id, mtime) in mtimes {
@@ -845,9 +997,14 @@ impl EditorState {
             if doc.loading.is_some() || doc.saving.is_some() {
                 continue;
             }
-            if self.documents[idx].note_disk_mtime(mtime) {
+            if self.documents[idx].note_disk_state(mtime) {
                 any_changed = true;
-                if !self.documents[idx].is_dirty() {
+                if mtime.is_none() {
+                    let title = self.documents[idx].display_title();
+                    self.set_status(format!(
+                        "{title} was deleted or moved on disk (save to write it again)"
+                    ));
+                } else if !self.documents[idx].is_dirty() {
                     let _ = self.reload_doc_idx(idx, &settings);
                     if idx == self.active_tab {
                         self.set_status("File changed on disk — reloaded automatically");

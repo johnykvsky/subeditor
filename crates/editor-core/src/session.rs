@@ -11,7 +11,9 @@ use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
 use crate::async_io::{finalize_loaded_payload, guard_panic, AsyncLoadKind};
-use crate::config::{session_path, Settings};
+use crate::config::{
+    config_dir, create_private_dir, create_private_file, hot_exit_dir, session_path, Settings,
+};
 use crate::document::Document;
 use crate::encoding::{EncodingId, LineEnding};
 use crate::selection::SelectionSet;
@@ -34,6 +36,11 @@ pub struct SavedTab {
     /// File mtime the unsaved edits are based on, to detect outside changes made while closed.
     #[serde(default)]
     pub disk_mtime: Option<SystemTime>,
+    /// The user picked `encoding`, so the file isn't detected again when it is reopened.
+    #[serde(default)]
+    pub encoding_chosen: bool,
+    #[serde(default)]
+    pub mixed_line_endings: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -57,6 +64,8 @@ pub struct SessionWriter {
     next_job: u64,
     committed_job: u64,
     in_flight: Option<u64>,
+    /// Some snapshots couldn't be restored: never delete files this session doesn't know.
+    pub(crate) keep_unknown_snapshots: bool,
     /// Id of the newest job written to disk; locked for the whole write.
     disk: Arc<Mutex<u64>>,
 }
@@ -71,6 +80,7 @@ pub struct SessionJob {
     snapshots: HashMap<u64, (u64, PathBuf)>,
     json: String,
     fingerprint: u64,
+    keep_unknown_snapshots: bool,
 }
 
 #[derive(Debug)]
@@ -177,6 +187,8 @@ impl SessionWriter {
                         is_dirty: doc.is_dirty(),
                         pinned: doc.pinned,
                         disk_mtime: doc.last_mtime,
+                        encoding_chosen: doc.chosen_encoding.is_some(),
+                        mixed_line_endings: doc.mixed_line_endings,
                     });
                 }
             }
@@ -206,6 +218,7 @@ impl SessionWriter {
             snapshots,
             json,
             fingerprint: fingerprint(documents, active_tab),
+            keep_unknown_snapshots: self.keep_unknown_snapshots,
         })
     }
 
@@ -286,7 +299,7 @@ impl SessionJob {
 
     fn write(&self) -> io::Result<()> {
         let dir = self.base_dir.join("hot_exit");
-        fs::create_dir_all(&dir)?;
+        create_private_dir(&dir)?;
         for (path, rope) in &self.writes {
             write_atomic(path, |w| rope.write_to(w))?;
         }
@@ -294,6 +307,9 @@ impl SessionJob {
             w.write_all(self.json.as_bytes())
         })?;
 
+        if self.keep_unknown_snapshots {
+            return Ok(());
+        }
         // The new session is committed; snapshots it doesn't reference are now stale
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -337,7 +353,7 @@ fn write_atomic(
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let result = File::create(&tmp)
+    let result = create_private_file(&tmp)
         .and_then(|f| {
             let mut w = BufWriter::new(f);
             fill(&mut w)?;
@@ -358,6 +374,42 @@ pub struct RestoredSession {
     pub recent_files: Vec<PathBuf>,
     /// Ids of placeholder tabs whose file still has to be loaded in the background.
     pub deferred_loads: Vec<u64>,
+    /// Something couldn't be restored; tell the user.
+    pub warning: Option<String>,
+    /// Backups that couldn't be restored are still in the Hot Exit directory: don't clean it up.
+    pub keep_unknown_snapshots: bool,
+}
+
+/// `session.json` can't be used. Move it and the unsaved text it refers to out of the way, where
+/// the next session write won't delete them.
+fn set_aside_session(reason: &str) -> RestoredSession {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dir = config_dir()
+        .join("recovery")
+        .join(format!("session_{stamp}"));
+    let moved = create_private_dir(&dir).and_then(|()| {
+        if let Ok(entries) = fs::read_dir(hot_exit_dir()) {
+            for entry in entries {
+                let entry = entry?;
+                fs::rename(entry.path(), dir.join(entry.file_name()))?;
+            }
+        }
+        fs::rename(session_path(), dir.join("session.json"))
+    });
+    let place = if moved.is_ok() { dir } else { hot_exit_dir() };
+    let warning = format!(
+        "Could not restore the last session ({reason}). Unsaved text was kept in {}",
+        place.display()
+    );
+    eprintln!("subnotepad: {warning}");
+    RestoredSession {
+        warning: Some(warning),
+        keep_unknown_snapshots: moved.is_err(),
+        ..Default::default()
+    }
 }
 
 /// Restore saved session tabs & recent files on startup. With `defer_large`, tabs for files of
@@ -370,11 +422,14 @@ pub fn load_session(
     theme_syntax_name: &str,
     defer_large: bool,
 ) -> RestoredSession {
-    let Ok(raw) = fs::read_to_string(session_path()) else {
-        return RestoredSession::default();
+    let raw = match fs::read(session_path()) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return RestoredSession::default(),
+        Err(e) => return set_aside_session(&e.to_string()),
     };
-    let Ok(data) = serde_json::from_str::<SessionData>(&raw) else {
-        return RestoredSession::default();
+    let data = match serde_json::from_slice::<SessionData>(&raw) {
+        Ok(data) => data,
+        Err(e) => return set_aside_session(&format!("session.json: {e}")),
     };
 
     let mut restored = RestoredSession {
@@ -394,10 +449,15 @@ pub fn load_session(
         let id = *next_id;
         *next_id += 1;
 
-        let snapshot = tab
-            .hot_exit_file
-            .as_ref()
-            .and_then(|snap| fs::read_to_string(snap).ok());
+        let snapshot = tab.hot_exit_file.as_ref().and_then(|snap| {
+            fs::read_to_string(snap)
+                .map_err(|e| {
+                    restored.keep_unknown_snapshots = true;
+                    restored.warning = Some(format!("Could not restore unsaved text: {snap}: {e}"));
+                })
+                .ok()
+        });
+        let chosen_encoding = tab.encoding_chosen.then_some(tab.encoding);
         let mut doc = if let Some(content) = snapshot {
             // Unsaved text wins; the file on disk isn't read at all
             restore_snapshot(id, &tab, content, settings, syntax_mgr, theme_syntax_name)
@@ -410,11 +470,19 @@ pub fn load_session(
             if defer_large && size >= ASYNC_LOAD_MIN_BYTES {
                 let mut d = Document::new_untitled(id, settings, theme_syntax_name);
                 d.file_path = Some(p);
+                d.chosen_encoding = chosen_encoding;
                 d.pending_goto = Some((tab.cursor_line + 1, Some(tab.cursor_col + 1)));
                 restored.deferred_loads.push(id);
                 d
             } else {
-                match Document::open_from_path(id, p, settings, syntax_mgr, theme_syntax_name) {
+                match Document::open_with_encoding(
+                    id,
+                    p,
+                    chosen_encoding,
+                    settings,
+                    syntax_mgr,
+                    theme_syntax_name,
+                ) {
                     Ok(d) => d,
                     Err(_) => continue,
                 }
@@ -455,6 +523,7 @@ fn restore_snapshot(
         Rope::from_str(&content),
         tab.encoding,
         tab.line_ending,
+        tab.mixed_line_endings,
         false,
         meta.as_ref().map_or(0, |m| m.len()),
         meta.and_then(|m| m.modified().ok()),
@@ -468,6 +537,7 @@ fn restore_snapshot(
     };
     doc.apply_load(payload, AsyncLoadKind::InitialOpen, settings);
     doc.set_syntax(syntax, theme_syntax_name);
+    doc.chosen_encoding = tab.encoding_chosen.then_some(tab.encoding);
     if tab.is_dirty || doc.file_path.is_none() {
         doc.history.mark_dirty_always();
         if tab.disk_mtime.is_some() {

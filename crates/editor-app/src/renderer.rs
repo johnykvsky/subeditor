@@ -1,8 +1,10 @@
+use editor_core::cells::{end_vcol, Cells};
+use editor_core::wrap::is_even;
 use editor_core::{EditorState, FindFocus, HighlightSpan, MiniInput, PaletteMode, Rgba};
 
 use crate::canvas::{Canvas, Rect, TextEngine};
 use crate::layout::{
-    build_visual_rows, char_col_to_visual_col, expand_tabs_for_display, FindButtonId, StatusPillId,
+    build_visual_rows, expand_tabs_for_display, visual_col_to_char_col, FindButtonId, StatusPillId,
     UiLayout, VisualRow,
 };
 use crate::menu::{MenuEntry, MenuState};
@@ -285,77 +287,83 @@ fn render_tab_bar(
     );
 
     let ui_font = 12.5 * layout.scale;
-    for &(idx, tab_r, close_r) in &layout.tab_rects {
-        let Some(doc) = state.documents.get(idx) else {
-            continue;
-        };
-        let is_active = idx == state.active_tab;
-        let is_hover = tab_r.contains(mouse_pos.0, mouse_pos.1);
-        let bg = if is_active {
-            t.tab_active_bg
-        } else if is_hover {
-            t.tab_hover_bg
-        } else {
-            t.tab_inactive_bg
-        };
-        canvas.fill_rect(tab_r, bg);
+    canvas.with_clip(layout.tabs_view, |canvas| {
+        for &(idx, tab_r, close_r) in &layout.tab_rects {
+            if tab_r.right() <= layout.tabs_view.x || tab_r.x >= layout.tabs_view.right() {
+                continue;
+            }
+            let Some(doc) = state.documents.get(idx) else {
+                continue;
+            };
+            let is_active = idx == state.active_tab;
+            let is_hover = tab_r.contains(mouse_pos.0, mouse_pos.1)
+                && layout.tabs_view.contains(mouse_pos.0, mouse_pos.1);
+            let bg = if is_active {
+                t.tab_active_bg
+            } else if is_hover {
+                t.tab_hover_bg
+            } else {
+                t.tab_inactive_bg
+            };
+            canvas.fill_rect(tab_r, bg);
 
-        if is_active {
-            canvas.fill_rect(
-                Rect::new(tab_r.x, tab_r.y, tab_r.w, layout.px(2.0)),
-                t.tab_accent,
+            if is_active {
+                canvas.fill_rect(
+                    Rect::new(tab_r.x, tab_r.y, tab_r.w, layout.px(2.0)),
+                    t.tab_accent,
+                );
+            }
+
+            let fg = if is_active {
+                t.tab_fg
+            } else {
+                t.tab_inactive_fg
+            };
+            let title = doc.display_title();
+            let text_clip = Rect::new(
+                tab_r.x + layout.px(8.0),
+                tab_r.y,
+                (close_r.x - tab_r.x - layout.px(12.0)).max(0),
+                tab_r.h,
             );
-        }
+            canvas.with_clip(text_clip, |c| {
+                let ty = tab_r.y + (tab_r.h - layout.px(16.0)) / 2;
+                text_engine.draw_ui_text(c, text_clip.x, ty, &title, fg, ui_font, false, is_active);
+            });
 
-        let fg = if is_active {
-            t.tab_fg
-        } else {
-            t.tab_inactive_fg
-        };
-        let title = doc.display_title();
-        let text_clip = Rect::new(
-            tab_r.x + layout.px(8.0),
-            tab_r.y,
-            (close_r.x - tab_r.x - layout.px(12.0)).max(0),
-            tab_r.h,
-        );
-        canvas.with_clip(text_clip, |c| {
-            let ty = tab_r.y + (tab_r.h - layout.px(16.0)) / 2;
-            text_engine.draw_ui_text(c, text_clip.x, ty, &title, fg, ui_font, false, is_active);
-        });
-
-        let close_hover = close_r.contains(mouse_pos.0, mouse_pos.1);
-        if doc.pinned {
-            if doc.is_dirty() {
+            let close_hover = close_r.contains(mouse_pos.0, mouse_pos.1);
+            if doc.pinned {
+                if doc.is_dirty() {
+                    canvas.fill_circle(
+                        close_r.x + close_r.w / 2,
+                        close_r.y + close_r.h / 2,
+                        layout.px(4.0).max(3),
+                        t.tab_dirty_dot,
+                    );
+                } else {
+                    // Pinned badge indicator instead of close '×' so pinned tabs aren't closed by accident
+                    let pin_sz = layout.px(5.0).max(4);
+                    let px = close_r.x + (close_r.w - pin_sz) / 2;
+                    let py = close_r.y + (close_r.h - pin_sz) / 2;
+                    canvas.fill_rect(Rect::new(px, py, pin_sz, pin_sz), t.tab_accent);
+                }
+            } else if doc.is_dirty() && !close_hover {
                 canvas.fill_circle(
                     close_r.x + close_r.w / 2,
                     close_r.y + close_r.h / 2,
                     layout.px(4.0).max(3),
                     t.tab_dirty_dot,
                 );
-            } else {
-                // Pinned badge indicator instead of close '×' so pinned tabs aren't closed by accident
-                let pin_sz = layout.px(5.0).max(4);
-                let px = close_r.x + (close_r.w - pin_sz) / 2;
-                let py = close_r.y + (close_r.h - pin_sz) / 2;
-                canvas.fill_rect(Rect::new(px, py, pin_sz, pin_sz), t.tab_accent);
+            } else if is_active || is_hover || close_hover {
+                if close_hover {
+                    canvas.fill_rect(close_r, t.button_bg);
+                }
+                let cx = close_r.x + layout.px(4.0);
+                let cy = close_r.y + layout.px(1.0);
+                text_engine.draw_ui_text(canvas, cx, cy, "×", fg, ui_font, false, false);
             }
-        } else if doc.is_dirty() && !close_hover {
-            canvas.fill_circle(
-                close_r.x + close_r.w / 2,
-                close_r.y + close_r.h / 2,
-                layout.px(4.0).max(3),
-                t.tab_dirty_dot,
-            );
-        } else if is_active || is_hover || close_hover {
-            if close_hover {
-                canvas.fill_rect(close_r, t.button_bg);
-            }
-            let cx = close_r.x + layout.px(4.0);
-            let cy = close_r.y + layout.px(1.0);
-            text_engine.draw_ui_text(canvas, cx, cy, "×", fg, ui_font, false, false);
         }
-    }
+    });
 
     // '+' New Tab button
     let plus_hover = layout.new_tab_btn.contains(mouse_pos.0, mouse_pos.1);
@@ -508,16 +516,28 @@ fn render_editor_viewport(
         let row_end_char = line_start_char + row.end_col;
 
         // Slice only the visible segment of this row (protects against multi-MB single lines!)
-        let (slice_start_col, slice_end_col) = if state.active_doc().word_wrap {
-            (row.start_col, row.end_col)
+        // `slice_start_vcol` is the screen column within the row where the slice starts
+        let (slice_start_col, slice_start_vcol, slice_end_col) = if state.active_doc().word_wrap {
+            (row.start_col, 0, row.end_col)
         } else {
             let line_len = row.end_col;
             if line_len > 2048 {
-                let s = horiz_start_col.min(line_len);
-                let e = (s + max_visible_cols).min(line_len);
-                (s, e)
+                let buf = &state.active_doc().buffer;
+                let line = buf
+                    .rope()
+                    .slice(buf.line_start_char(doc_line)..buf.line_start_char(doc_line) + line_len);
+                let (s, vcol) = if horiz_start_col == 0 || is_even(line) {
+                    let s = horiz_start_col.min(line_len);
+                    (s, s)
+                } else {
+                    let text = line.to_string();
+                    let s = visual_col_to_char_col(&text, horiz_start_col, tab_size);
+                    let end = text.char_indices().nth(s).map_or(text.len(), |(b, _)| b);
+                    (s, end_vcol(&text[..end], 0, tab_size))
+                };
+                (s, vcol, (s + max_visible_cols).min(line_len))
             } else {
-                (0, line_len)
+                (0, 0, line_len)
             }
         };
         let raw_slice = state.active_doc().buffer.line_slice_chars(
@@ -525,15 +545,14 @@ fn render_editor_viewport(
             slice_start_col,
             slice_end_col.saturating_sub(slice_start_col),
         );
-        let display_text = expand_tabs_for_display(&raw_slice, tab_size);
+        let display_text = expand_tabs_for_display(&raw_slice, slice_start_vcol, tab_size);
 
         // Compute visual x helper for any char col within this row
         let col_to_x = |char_col: usize| -> i32 {
             let clamped = char_col.clamp(slice_start_col, slice_end_col);
             let rel = clamped.saturating_sub(slice_start_col);
             let prefix: String = raw_slice.chars().take(rel).collect();
-            let vcol =
-                slice_start_col + char_col_to_visual_col(&prefix, rel, tab_size) - row.start_col;
+            let vcol = end_vcol(&prefix, slice_start_vcol, tab_size);
             text_origin_x + ((vcol as f32) * layout.char_width - scroll_x).round() as i32
         };
 
@@ -612,8 +631,7 @@ fn render_editor_viewport(
 
             // 4. Draw text (skip syntax engine completely when in Plain Text or Large File mode)
             let draw_x = text_origin_x
-                + (((slice_start_col - row.start_col) as f32) * layout.char_width - scroll_x)
-                    .round() as i32;
+                + ((slice_start_vcol as f32) * layout.char_width - scroll_x).round() as i32;
 
             let is_plain = is_large_file || state.active_doc().syntax_name == "Plain Text";
             let spans: Vec<HighlightSpan> = if is_plain {
@@ -680,17 +698,13 @@ fn render_editor_viewport(
 
             // 5. Whitespace markers
             if settings.show_whitespace {
-                let mut vcol = 0usize;
-                for ch in raw_slice.chars() {
-                    let step = if ch == '\t' {
-                        tab_size - (vcol % tab_size)
-                    } else {
-                        1
-                    };
-                    if ch == ' ' || ch == '\t' {
+                for cell in Cells::new(&raw_slice, slice_start_vcol, tab_size) {
+                    let step = cell.width;
+                    if cell.text == " " || cell.text == "\t" {
+                        let vcol = cell.vcol - slice_start_vcol;
                         let wx = draw_x + ((vcol as f32) * layout.char_width).round() as i32;
                         let mid_y = row_y + row_h / 2;
-                        if ch == ' ' {
+                        if cell.text == " " {
                             let dot = layout.px(2.0).max(2);
                             c.fill_rect(
                                 Rect::new(
@@ -710,7 +724,6 @@ fn render_editor_viewport(
                             );
                         }
                     }
-                    vcol += step;
                 }
             }
 
@@ -894,18 +907,16 @@ fn remap_spans_for_slice(
 
     // Build byte map for slice
     let mut orig_to_disp = Vec::with_capacity(e_idx - s_idx + 1);
-    let mut vcol = 0usize;
+    let mut orig_byte = slice_start_byte;
     let mut disp_byte = 0usize;
-    for &(orig_b, ch) in &chars[s_idx..e_idx] {
-        orig_to_disp.push((orig_b, disp_byte));
-        if ch == '\t' {
-            let spaces = tab_size - (vcol % tab_size);
-            vcol += spaces;
-            disp_byte += spaces;
+    for cell in Cells::new(&full_line[slice_start_byte..slice_end_byte], 0, tab_size) {
+        orig_to_disp.push((orig_byte, disp_byte));
+        orig_byte += cell.text.len();
+        disp_byte += if cell.text == "\t" {
+            cell.width
         } else {
-            vcol += 1;
-            disp_byte += ch.len_utf8();
-        }
+            cell.text.len()
+        };
     }
     orig_to_disp.push((slice_end_byte, disp_byte));
 
@@ -1243,7 +1254,7 @@ fn render_status_bar(
                     format!("Tab Size: {}", doc.tab_size)
                 }
             }
-            StatusPillId::LineEnding => doc.line_ending.display_name().to_string(),
+            StatusPillId::LineEnding => doc.line_ending_label(),
             StatusPillId::Encoding => doc.encoding_label(),
             StatusPillId::Syntax => doc.syntax_name.clone(),
         };

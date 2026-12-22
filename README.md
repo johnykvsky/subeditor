@@ -67,11 +67,11 @@ Measured head-to-head on Linux (`X11`, isolated clean config for both editors, n
 ### Prerequisites
 
 **Linux**
-- Rust toolchain (`rustc` / `cargo`, edition 2021)
+- Rust toolchain (`rustc` / `cargo`) 1.92 or newer
 - Standard system libraries: `fontconfig`, `freetype`, and `xkbcommon` / `wayland` / `X11`
 
 **macOS**
-- Rust toolchain (`rustc` / `cargo`, edition 2021) — no extra system libraries needed
+- Rust toolchain (`rustc` / `cargo`) 1.92 or newer — no extra system libraries needed
 - Xcode Command Line Tools (already installed with the Rust toolchain on most Macs) and Xcode's `iconutil` for building the `.app` bundle
 
 ### Build & Run
