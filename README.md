@@ -4,6 +4,14 @@ A blazing-fast, lightweight desktop text editor written in **Rust**, inspired by
 
 Built specifically for **instant file viewing, log/config inspection, and surgical text editing** — without project management bloat, background indexers, or heavy scripting runtimes.
 
+[![CI](https://github.com/johnykvsky/subeditor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/johnykvsky/subeditor/actions/workflows/ci.yml)
+![Version](https://img.shields.io/badge/version-v0.0.8-brightgreen)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
+![Rust 1.92+](https://img.shields.io/badge/Rust-1.92%2B-orange)
+![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS-lightgrey)
+
+---
+
 ![Screenshot](subnotepad.jpg)
 
 ---
