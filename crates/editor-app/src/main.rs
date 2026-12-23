@@ -20,7 +20,8 @@ use clap::Parser;
 use editor_core::{
     config::{config_dir, user_keymap_path, user_settings_path},
     AsyncEvent, AsyncSink, Command, ConfirmChoice, CursorMove, Document, EditorState, FindFocus,
-    IpcOpenRequest, KeyStroke, PaletteMode, Rgba, Selection, SelectionSet, UiRequest,
+    IpcOpenRequest, KeyStroke, PaletteAction, PaletteMode, Rgba, Selection, SelectionSet,
+    UiRequest,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use softbuffer::{Context, Surface};
@@ -34,7 +35,10 @@ use winit::window::{CursorIcon, UserAttentionType, Window, WindowId};
 use crate::canvas::{Canvas, Rect, TextEngine};
 use crate::ipc::{IpcServerGuard, PrimaryLock, Startup};
 use crate::layout::{FindButtonId, StatusPillId, UiLayout};
-use crate::menu::{execute_menu_action, MenuAction, MenuEntry, MenuState};
+use crate::menu::{
+    build_menus, build_tab_context_menu, execute_menu_action, MenuAction, MenuEntry, MenuKey,
+    MenuState,
+};
 
 const APP_TITLE: &str = concat!("subnotepad ", env!("CARGO_PKG_VERSION"));
 
@@ -340,11 +344,20 @@ impl EditorApp {
         }
     }
 
+    /// A native file dialog that belongs to our window, so it opens on top of it with focus.
+    fn file_dialog(&self) -> rfd::FileDialog {
+        let dialog = rfd::FileDialog::new();
+        match self.window {
+            Some(ref win) => dialog.set_parent(win),
+            None => dialog,
+        }
+    }
+
     fn handle_ui_request(&mut self, req: UiRequest, event_loop: &ActiveEventLoop) {
         match req {
             UiRequest::None => {}
             UiRequest::OpenFileDialog => {
-                if let Some(files) = rfd::FileDialog::new().pick_files() {
+                if let Some(files) = self.file_dialog().pick_files() {
                     for f in files {
                         self.state.open_file(f);
                     }
@@ -352,7 +365,7 @@ impl EditorApp {
                 }
             }
             UiRequest::SaveAsDialog => {
-                let mut dlg = rfd::FileDialog::new();
+                let mut dlg = self.file_dialog();
                 if let Some(ref p) = self.state.active_doc().file_path {
                     if let Some(parent) = p.parent() {
                         dlg = dlg.set_directory(parent);
@@ -495,14 +508,6 @@ impl EditorApp {
         event_loop: &ActiveEventLoop,
     ) {
         self.reset_caret_blink();
-        if self.menu_state.has_any_popup() {
-            if matches!(logical_key, Key::Named(NamedKey::Escape)) {
-                self.menu_state.close();
-                self.request_redraw();
-                return;
-            }
-            self.menu_state.close();
-        }
         let mods = KeyMods {
             ctrl: platform::is_primary_modifier_for_key(self.modifiers, logical_key),
             shift: self.modifiers.shift_key(),
@@ -521,19 +526,131 @@ impl EditorApp {
             logical_key
         };
 
-        if self.state.confirm_close.is_some() {
+        if self.menu_state.has_any_popup()
+            && self.handle_menu_key(logical_key, stroke_key, text, mods, event_loop)
+        {
+            // Handled
+        } else if self.state.confirm_close.is_some() {
             self.handle_confirm_key(logical_key, mods, event_loop);
         } else if self.state.palette.visible {
             self.handle_palette_key(logical_key, text, mods, event_loop);
         } else if self.handle_escape_key(logical_key, mods)
             || (!option_text && self.handle_keymap_key(stroke_key, mods, event_loop))
+            || self.handle_open_menu_key(logical_key, mods)
         {
             // Handled
         } else if self.is_find_focused() {
-            self.handle_find_key(logical_key, text, mods, event_loop);
+            self.handle_find_key(logical_key, stroke_key, text, mods, event_loop);
         } else {
             self.handle_editor_key(logical_key, text, mods, event_loop);
         }
+    }
+
+    /// An open menu: arrows/Tab move, Enter/Space choose, Escape and F10 close. Shortcuts close
+    /// the menu and still run; any other key is swallowed, so that nothing reaches the document.
+    /// Returns `true` when the key was consumed.
+    fn handle_menu_key(
+        &mut self,
+        logical_key: &Key,
+        stroke_key: &Key,
+        text: Option<&str>,
+        mods: KeyMods,
+        event_loop: &ActiveEventLoop,
+    ) -> bool {
+        let KeyMods { ctrl, shift, alt } = mods;
+        self.request_redraw();
+        if self.state.confirm_close.is_some() {
+            // The prompt is on top and takes the key
+            self.menu_state.close();
+            return false;
+        }
+        let menu_key = match logical_key {
+            Key::Named(NamedKey::Escape | NamedKey::F10 | NamedKey::ContextMenu) => {
+                self.menu_state.close();
+                return true;
+            }
+            _ if ctrl || alt => None,
+            Key::Named(NamedKey::ArrowUp) => Some(MenuKey::Up),
+            Key::Named(NamedKey::ArrowDown) => Some(MenuKey::Down),
+            Key::Named(NamedKey::Tab) if shift => Some(MenuKey::Up),
+            Key::Named(NamedKey::Tab) => Some(MenuKey::Down),
+            Key::Named(NamedKey::ArrowLeft) => Some(MenuKey::Left),
+            Key::Named(NamedKey::ArrowRight) => Some(MenuKey::Right),
+            Key::Named(NamedKey::Home) => Some(MenuKey::Home),
+            Key::Named(NamedKey::End) => Some(MenuKey::End),
+            Key::Named(NamedKey::Enter | NamedKey::Space) => Some(MenuKey::Activate),
+            _ => None,
+        };
+        if let Some(key) = menu_key {
+            let menus = build_menus(&self.state);
+            let context = match self.menu_state.tab_context {
+                Some((idx, ..)) => build_tab_context_menu(&self.state, idx),
+                None => Vec::new(),
+            };
+            let from_menu_bar = self.menu_state.is_open();
+            if let Some(action) = self.menu_state.handle_key(key, &menus, &context) {
+                self.run_menu_action(action, from_menu_bar, event_loop);
+            }
+            return true;
+        }
+        let is_shortcut = text.is_none()
+            && key_to_stroke(stroke_key, ctrl, alt, shift).is_some_and(|ks| {
+                self.state.keymap.lookup_single(&ks).is_some()
+                    || self.state.keymap.is_chord_prefix(&ks)
+            });
+        if is_shortcut {
+            self.menu_state.close();
+        }
+        !is_shortcut
+    }
+
+    /// F10 opens the menu bar; Shift+F10 or the Menu key opens the active tab's context menu.
+    /// Runs after the keymap, so user bindings for these keys win. Returns `true` if handled.
+    fn handle_open_menu_key(&mut self, logical_key: &Key, mods: KeyMods) -> bool {
+        if mods.ctrl || mods.alt {
+            return false;
+        }
+        match logical_key {
+            Key::Named(NamedKey::F10) if !mods.shift => self.menu_state.open_menu(0, Some(0)),
+            Key::Named(NamedKey::F10 | NamedKey::ContextMenu) => {
+                let active = self.state.active_tab;
+                let view = self.layout.tabs_view;
+                let x = self
+                    .layout
+                    .tab_rects
+                    .iter()
+                    .find(|&&(idx, ..)| idx == active)
+                    .map_or(view.x, |&(_, r, _)| r.x.max(view.x));
+                let y = self.layout.tab_bar.bottom();
+                self.menu_state.open_tab_context(active, x, y, Some(0));
+            }
+            _ => return false,
+        }
+        self.request_redraw();
+        true
+    }
+
+    /// Run a chosen menu entry; the menu is already closed.
+    fn run_menu_action(
+        &mut self,
+        action: MenuAction,
+        from_menu_bar: bool,
+        event_loop: &ActiveEventLoop,
+    ) {
+        if matches!(
+            action,
+            MenuAction::Command(Command::OpenFind | Command::OpenReplace)
+        ) {
+            self.find_has_focus = true;
+        }
+        let req = execute_menu_action(&mut self.state, action);
+        self.handle_ui_request(req, event_loop);
+        if from_menu_bar {
+            self.layout.ensure_cursor_visible(&mut self.state);
+        }
+        self.update_title();
+        self.check_auto_exit_after_wait(event_loop);
+        self.request_redraw();
     }
 
     /// Unsaved-changes prompt: arrows/Tab move between buttons, Enter/Space or a letter choose.
@@ -578,6 +695,20 @@ impl EditorApp {
         self.request_redraw();
     }
 
+    /// Run the selected palette item, moving focus to the Find bar if that is what it opens.
+    fn confirm_palette(&mut self) -> UiRequest {
+        let palette = &self.state.palette;
+        if palette.items.get(palette.selected).is_some_and(|item| {
+            matches!(
+                item.action,
+                PaletteAction::RunCommand(Command::OpenFind | Command::OpenReplace)
+            )
+        }) {
+            self.find_has_focus = true;
+        }
+        self.state.confirm_palette()
+    }
+
     /// Command palette input and list navigation.
     fn handle_palette_key(
         &mut self,
@@ -592,7 +723,7 @@ impl EditorApp {
                 self.state.palette.visible = false;
             }
             Key::Named(NamedKey::Enter) => {
-                let req = self.state.confirm_palette();
+                let req = self.confirm_palette();
                 self.handle_ui_request(req, event_loop);
                 self.layout.ensure_cursor_visible(&mut self.state);
             }
@@ -727,11 +858,20 @@ impl EditorApp {
     fn handle_find_key(
         &mut self,
         logical_key: &Key,
+        stroke_key: &Key,
         text: Option<&str>,
         mods: KeyMods,
         event_loop: &ActiveEventLoop,
     ) {
         let KeyMods { ctrl, shift, alt } = mods;
+        // Alt+R/C/W toggle options; with Cmd on macOS, where Option+letter types text
+        if alt && !shift && ctrl == platform::MACOS {
+            if let Some(id) = find_toggle_for_key(stroke_key) {
+                self.toggle_find_option(id);
+                self.request_redraw();
+                return;
+            }
+        }
         match logical_key {
             Key::Named(NamedKey::Escape) => {
                 self.state.find.visible = false;
@@ -1052,11 +1192,7 @@ impl EditorApp {
                         self.layout.tab_ctx_entries.get(i).cloned()
                     {
                         self.menu_state.close();
-                        let req = execute_menu_action(&mut self.state, action);
-                        self.handle_ui_request(req, event_loop);
-                        self.update_title();
-                        self.check_auto_exit_after_wait(event_loop);
-                        self.request_redraw();
+                        self.run_menu_action(action, false, event_loop);
                     }
                     return true;
                 }
@@ -1100,18 +1236,7 @@ impl EditorApp {
                             });
                         if let Some(action) = chosen {
                             self.menu_state.close();
-                            let focus_find = matches!(
-                                action,
-                                MenuAction::Command(Command::OpenFind | Command::OpenReplace)
-                            );
-                            let req = execute_menu_action(&mut self.state, action);
-                            if focus_find {
-                                self.find_has_focus = true;
-                            }
-                            self.handle_ui_request(req, event_loop);
-                            self.layout.ensure_cursor_visible(&mut self.state);
-                            self.update_title();
-                            self.request_redraw();
+                            self.run_menu_action(action, true, event_loop);
                         }
                         return true;
                     }
@@ -1134,21 +1259,10 @@ impl EditorApp {
                         match entry {
                             Some(MenuEntry::Action { action, .. }) => {
                                 self.menu_state.close();
-                                let focus_find = matches!(
-                                    action,
-                                    MenuAction::Command(Command::OpenFind | Command::OpenReplace)
-                                );
-                                let req = execute_menu_action(&mut self.state, action);
-                                if focus_find {
-                                    self.find_has_focus = true;
-                                }
-                                self.handle_ui_request(req, event_loop);
-                                self.layout.ensure_cursor_visible(&mut self.state);
-                                self.update_title();
-                                self.check_auto_exit_after_wait(event_loop);
-                                self.request_redraw();
+                                self.run_menu_action(action, true, event_loop);
                             }
                             Some(MenuEntry::Submenu { .. }) => {
+                                self.menu_state.selected = Some(i);
                                 self.menu_state.open_submenu = Some(i);
                                 self.request_redraw();
                             }
@@ -1168,8 +1282,7 @@ impl EditorApp {
                     if self.menu_state.open_top == Some(idx) {
                         self.menu_state.close();
                     } else {
-                        self.menu_state.open_top = Some(idx);
-                        self.menu_state.open_submenu = None;
+                        self.menu_state.open_menu(idx, None);
                     }
                     self.request_redraw();
                     return true;
@@ -1202,8 +1315,7 @@ impl EditorApp {
             for &(idx, rect) in &self.layout.menu_top_rects {
                 if rect.contains(mx, my) {
                     self.state.palette.visible = false;
-                    self.menu_state.open_top = Some(idx);
-                    self.menu_state.open_submenu = None;
+                    self.menu_state.open_menu(idx, None);
                     self.request_redraw();
                     return true;
                 }
@@ -1227,7 +1339,7 @@ impl EditorApp {
         for &(idx, rect) in &self.layout.palette_items {
             if rect.contains(mx, my) {
                 self.state.palette.selected = idx;
-                let req = self.state.confirm_palette();
+                let req = self.confirm_palette();
                 self.handle_ui_request(req, event_loop);
                 self.layout.ensure_cursor_visible(&mut self.state);
                 self.update_title();
@@ -1261,9 +1373,8 @@ impl EditorApp {
             if on_tabs && tab_r.contains(mx, my) {
                 if button == MouseButton::Right {
                     self.state.palette.visible = false;
-                    self.menu_state.open_top = None;
-                    self.menu_state.open_submenu = None;
-                    self.menu_state.tab_context = Some((idx, mx as i32, tab_r.bottom()));
+                    self.menu_state
+                        .open_tab_context(idx, mx as i32, tab_r.bottom(), None);
                 } else if button == MouseButton::Middle
                     || (button == MouseButton::Left
                         && close_r.contains(mx, my)
@@ -1342,6 +1453,19 @@ impl EditorApp {
         true
     }
 
+    /// Flip the regex, case or whole-word option and search again.
+    fn toggle_find_option(&mut self, id: FindButtonId) {
+        let options = &mut self.state.find.options;
+        match id {
+            FindButtonId::ToggleRegex => options.regex = !options.regex,
+            FindButtonId::ToggleCase => options.case_sensitive = !options.case_sensitive,
+            FindButtonId::ToggleWholeWord => options.whole_word = !options.whole_word,
+            _ => return,
+        }
+        self.state.find.invalidate();
+        self.state.refresh_find_matches();
+    }
+
     /// Find / Replace panel: inputs, option toggles and buttons.
     /// Returns `true` when the click was consumed.
     fn click_find_panel(&mut self, click: Click) -> bool {
@@ -1372,22 +1496,9 @@ impl EditorApp {
         for &(id, rect) in &self.layout.find_buttons {
             if rect.contains(mx, my) {
                 match id {
-                    FindButtonId::ToggleRegex => {
-                        self.state.find.options.regex = !self.state.find.options.regex;
-                        self.state.find.invalidate();
-                        self.state.refresh_find_matches();
-                    }
-                    FindButtonId::ToggleCase => {
-                        self.state.find.options.case_sensitive =
-                            !self.state.find.options.case_sensitive;
-                        self.state.find.invalidate();
-                        self.state.refresh_find_matches();
-                    }
-                    FindButtonId::ToggleWholeWord => {
-                        self.state.find.options.whole_word = !self.state.find.options.whole_word;
-                        self.state.find.invalidate();
-                        self.state.refresh_find_matches();
-                    }
+                    FindButtonId::ToggleRegex
+                    | FindButtonId::ToggleCase
+                    | FindButtonId::ToggleWholeWord => self.toggle_find_option(id),
                     FindButtonId::ToggleWrap => {
                         self.state.find.options.wrap_around = !self.state.find.options.wrap_around;
                     }
@@ -1570,7 +1681,17 @@ impl EditorApp {
             return;
         }
 
+        // The highlighted row follows the mouse, and stays when the mouse is outside the menu
+        let row_at = |rects: &[(usize, Rect)]| {
+            rects
+                .iter()
+                .find(|(_, r)| r.contains(x, y))
+                .map(|&(i, _)| i)
+        };
         if self.menu_state.tab_context.is_some() {
+            if let Some(i) = row_at(&self.layout.tab_ctx_item_rects) {
+                self.menu_state.selected = Some(i);
+            }
             self.request_redraw();
             return;
         }
@@ -1580,12 +1701,20 @@ impl EditorApp {
             if self.layout.menu_bar.contains(x, y) {
                 for &(idx, rect) in &self.layout.menu_top_rects {
                     if rect.contains(x, y) && self.menu_state.open_top != Some(idx) {
-                        self.menu_state.open_top = Some(idx);
-                        self.menu_state.open_submenu = None;
+                        self.menu_state.open_menu(idx, None);
                         self.request_redraw();
                         return;
                     }
                 }
+            }
+            // The submenu overlaps the dropdown's edge and is drawn on top
+            if self.menu_state.open_submenu.is_some() && self.layout.submenu_dropdown.contains(x, y)
+            {
+                if let Some(i) = row_at(&self.layout.submenu_item_rects) {
+                    self.menu_state.sub_selected = Some(i);
+                }
+                self.request_redraw();
+                return;
             }
             if let Some(top_idx) = self.menu_state.open_top {
                 if self.layout.menu_dropdown.contains(x, y) {
@@ -1596,9 +1725,9 @@ impl EditorApp {
                                 Some(MenuEntry::Submenu { .. })
                             );
                             let next_sub = if is_sub { Some(i) } else { None };
-                            if self.menu_state.open_submenu != next_sub {
-                                self.menu_state.open_submenu = next_sub;
-                            }
+                            self.menu_state.selected = Some(i);
+                            self.menu_state.sub_selected = None;
+                            self.menu_state.open_submenu = next_sub;
                             self.request_redraw();
                             return;
                         }
@@ -1840,6 +1969,8 @@ impl EditorApp {
         let full = self.frame_dirty.get() || self.base_size != (size.width, size.height);
         if full {
             // Render without carets and keep that, then add the carets on top
+            // Commands such as Find All hide the bar, which gives the editor focus again
+            let find_focused = self.state.find.visible && self.find_has_focus;
             let mut canvas = Canvas::new(&mut buffer, size.width as usize, size.height as usize);
             renderer::render_frame(
                 &mut canvas,
@@ -1848,7 +1979,7 @@ impl EditorApp {
                 &self.menu_state,
                 &self.layout,
                 false,
-                self.find_has_focus,
+                find_focused,
                 self.mouse_pos,
             );
             self.blink_marks = std::mem::take(&mut canvas.blink_marks);
@@ -2088,6 +2219,19 @@ impl ApplicationHandler<AppEvent> for EditorApp {
     }
 }
 
+/// The Find option that Alt+letter toggles.
+fn find_toggle_for_key(key: &Key) -> Option<FindButtonId> {
+    let Key::Character(c) = key else {
+        return None;
+    };
+    match c.to_lowercase().as_str() {
+        "r" => Some(FindButtonId::ToggleRegex),
+        "c" => Some(FindButtonId::ToggleCase),
+        "w" => Some(FindButtonId::ToggleWholeWord),
+        _ => None,
+    }
+}
+
 /// Show the text being composed, underlined, at the input's caret.
 fn draw_preedit(
     text_engine: &mut TextEngine,
@@ -2281,6 +2425,16 @@ fn main() {
 mod tests {
     use super::*;
     use editor_core::Settings;
+
+    #[test]
+    fn find_option_letters_match_either_case() {
+        let toggle = |c: &str| find_toggle_for_key(&Key::Character(c.into()));
+        assert!(matches!(toggle("r"), Some(FindButtonId::ToggleRegex)));
+        assert!(matches!(toggle("C"), Some(FindButtonId::ToggleCase)));
+        assert!(matches!(toggle("w"), Some(FindButtonId::ToggleWholeWord)));
+        assert!(toggle("x").is_none());
+        assert!(find_toggle_for_key(&Key::Named(NamedKey::Enter)).is_none());
+    }
 
     #[test]
     fn test_window_title_includes_lowercase_name_and_version() {

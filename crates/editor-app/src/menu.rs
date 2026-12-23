@@ -48,6 +48,44 @@ pub struct MenuState {
     pub open_submenu: Option<usize>,
     /// Right-click tab context menu: `(tab_idx, anchor_x, anchor_y)`
     pub tab_context: Option<(usize, i32, i32)>,
+    /// Highlighted row of the open dropdown or tab context menu; follows both mouse and keyboard.
+    pub selected: Option<usize>,
+    /// Highlighted row of the open submenu; `Some` means the arrow keys act on the submenu.
+    pub sub_selected: Option<usize>,
+}
+
+/// Keys that act on an open menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    Activate,
+}
+
+fn is_selectable(entry: &MenuEntry) -> bool {
+    !matches!(entry, MenuEntry::Separator)
+}
+
+/// The row that Up/Down/Home/End moves to, skipping separators and wrapping around.
+fn step(entries: &[MenuEntry], from: Option<usize>, key: MenuKey) -> Option<usize> {
+    let first = entries.iter().position(is_selectable);
+    let last = entries.iter().rposition(is_selectable);
+    match (key, from) {
+        (MenuKey::Down, Some(i)) => entries
+            .iter()
+            .enumerate()
+            .skip(i + 1)
+            .find(|(_, e)| is_selectable(e))
+            .map(|(n, _)| n)
+            .or(first),
+        (MenuKey::Up, Some(i)) => entries.iter().take(i).rposition(is_selectable).or(last),
+        (MenuKey::Up, None) | (MenuKey::End, _) => last,
+        _ => first,
+    }
 }
 
 impl MenuState {
@@ -60,9 +98,89 @@ impl MenuState {
     }
 
     pub fn close(&mut self) {
-        self.open_top = None;
-        self.open_submenu = None;
-        self.tab_context = None;
+        *self = Self::default();
+    }
+
+    /// Open a menu bar dropdown, with row `selected` highlighted.
+    pub fn open_menu(&mut self, top: usize, selected: Option<usize>) {
+        *self = Self {
+            open_top: Some(top),
+            selected,
+            ..Self::default()
+        };
+    }
+
+    /// Open the context menu of tab `idx` at `(x, y)`, with row `selected` highlighted.
+    pub fn open_tab_context(&mut self, idx: usize, x: i32, y: i32, selected: Option<usize>) {
+        *self = Self {
+            tab_context: Some((idx, x, y)),
+            selected,
+            ..Self::default()
+        };
+    }
+
+    /// Apply a key to the open menu. `menus` is the menu bar and `context` the tab context menu.
+    /// Returns the action to run when an entry was chosen; the menu is closed by then.
+    pub fn handle_key(
+        &mut self,
+        key: MenuKey,
+        menus: &[TopMenu],
+        context: &[MenuEntry],
+    ) -> Option<MenuAction> {
+        let entries = match self.open_top {
+            Some(top) => menus.get(top)?.items.as_slice(),
+            None => context,
+        };
+        let submenu = |row: Option<usize>| match entries.get(row?) {
+            Some(MenuEntry::Submenu { items, .. }) => Some(items.as_slice()),
+            _ => None,
+        };
+        // The submenu has the keyboard once one of its rows is highlighted
+        let in_submenu = self.sub_selected.and(submenu(self.open_submenu));
+
+        match key {
+            MenuKey::Up | MenuKey::Down | MenuKey::Home | MenuKey::End => {
+                if let Some(items) = in_submenu {
+                    self.sub_selected = step(items, self.sub_selected, key);
+                } else {
+                    self.selected = step(entries, self.selected, key);
+                    self.open_submenu = None;
+                }
+            }
+            MenuKey::Left if in_submenu.is_some() => {
+                self.open_submenu = None;
+                self.sub_selected = None;
+            }
+            MenuKey::Left | MenuKey::Right | MenuKey::Activate => {
+                if in_submenu.is_none() && key != MenuKey::Left {
+                    if let Some(items) = submenu(self.selected) {
+                        self.open_submenu = self.selected;
+                        self.sub_selected = step(items, None, MenuKey::Home);
+                        return None;
+                    }
+                }
+                if key == MenuKey::Activate {
+                    let (items, row) = match in_submenu {
+                        Some(items) => (items, self.sub_selected),
+                        None => (entries, self.selected),
+                    };
+                    if let Some(MenuEntry::Action { action, .. }) = items.get(row?) {
+                        let action = action.clone();
+                        self.close();
+                        return Some(action);
+                    }
+                } else if let Some(top) = self.open_top {
+                    let delta = if key == MenuKey::Left {
+                        menus.len() - 1
+                    } else {
+                        1
+                    };
+                    let next = (top + delta) % menus.len();
+                    self.open_menu(next, step(&menus[next].items, None, MenuKey::Home));
+                }
+            }
+        }
+        None
     }
 }
 
@@ -471,5 +589,100 @@ pub fn execute_menu_action(state: &mut EditorState, action: MenuAction) -> UiReq
         MenuAction::TabCopyPath(idx) => state.copy_tab_file_path(idx),
         MenuAction::TabCopyName(idx) => state.copy_tab_file_name(idx),
         MenuAction::TabOpenFolder(idx) => state.open_tab_containing_folder(idx),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn action(cmd: Command) -> MenuEntry {
+        MenuEntry::Action {
+            label: String::new(),
+            shortcut: None,
+            checked: false,
+            action: MenuAction::Command(cmd),
+        }
+    }
+
+    fn menus() -> Vec<TopMenu> {
+        vec![
+            TopMenu {
+                label: "A",
+                items: vec![
+                    action(Command::NewTab),
+                    MenuEntry::Separator,
+                    MenuEntry::Submenu {
+                        label: String::new(),
+                        items: vec![action(Command::Undo), action(Command::Redo)],
+                    },
+                ],
+            },
+            TopMenu {
+                label: "B",
+                items: vec![action(Command::Save)],
+            },
+        ]
+    }
+
+    #[test]
+    fn arrows_skip_separators_and_wrap() {
+        let (menus, mut m) = (menus(), MenuState::default());
+        m.open_menu(0, Some(0));
+        for (key, row) in [
+            (MenuKey::Down, 2),
+            (MenuKey::Down, 0),
+            (MenuKey::Up, 2),
+            (MenuKey::Up, 0),
+            (MenuKey::End, 2),
+            (MenuKey::Home, 0),
+        ] {
+            assert!(m.handle_key(key, &menus, &[]).is_none());
+            assert_eq!(m.selected, Some(row), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn left_and_right_switch_menus() {
+        let (menus, mut m) = (menus(), MenuState::default());
+        m.open_menu(0, Some(0));
+        m.handle_key(MenuKey::Left, &menus, &[]);
+        assert_eq!((m.open_top, m.selected), (Some(1), Some(0)));
+        m.handle_key(MenuKey::Right, &menus, &[]);
+        assert_eq!((m.open_top, m.selected), (Some(0), Some(0)));
+    }
+
+    #[test]
+    fn submenu_opens_moves_and_runs() {
+        let (menus, mut m) = (menus(), MenuState::default());
+        m.open_menu(0, Some(2));
+        m.handle_key(MenuKey::Right, &menus, &[]);
+        assert_eq!((m.open_submenu, m.sub_selected), (Some(2), Some(0)));
+        m.handle_key(MenuKey::Left, &menus, &[]);
+        assert_eq!((m.open_submenu, m.sub_selected), (None, None));
+        assert_eq!((m.open_top, m.selected), (Some(0), Some(2)));
+
+        assert!(m.handle_key(MenuKey::Activate, &menus, &[]).is_none());
+        m.handle_key(MenuKey::Down, &menus, &[]);
+        assert!(matches!(
+            m.handle_key(MenuKey::Activate, &menus, &[]),
+            Some(MenuAction::Command(Command::Redo))
+        ));
+        assert!(!m.has_any_popup());
+    }
+
+    #[test]
+    fn context_menu_runs_entry_and_ignores_enter_without_selection() {
+        let ctx = [action(Command::Save), action(Command::Undo)];
+        let mut m = MenuState::default();
+        m.open_tab_context(0, 0, 0, None);
+        assert!(m.handle_key(MenuKey::Activate, &[], &ctx).is_none());
+        assert!(m.has_any_popup());
+        m.handle_key(MenuKey::Right, &[], &ctx);
+        m.handle_key(MenuKey::Down, &[], &ctx);
+        assert!(matches!(
+            m.handle_key(MenuKey::Activate, &[], &ctx),
+            Some(MenuAction::Command(Command::Save))
+        ));
     }
 }

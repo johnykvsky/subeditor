@@ -138,6 +138,7 @@ All shortcuts can be customized in `keymap.json` in the config directory (access
 | `Ctrl+Tab` | Switch to Most Recently Used Tab |
 | `Ctrl+PgUp` / `Ctrl+PgDn` / `Ctrl+1..9` | Navigate Tabs |
 | `Ctrl+F` / `Ctrl+H` | Find / Replace (`Shift+Enter` for newline, `Alt+Enter` Find All → Multi-Cursor) |
+| `Alt+R` / `Alt+C` / `Alt+W` (macOS: with `Cmd`) | In the Find bar: toggle Regex / Case Sensitive / Whole Word |
 | `F3` / `Shift+F3` | Find Next / Find Previous |
 | `Ctrl+Shift+H` / `Ctrl+Alt+Enter` | Replace Next / Replace All |
 | `Ctrl+G` | Go to `line[:col]` |
@@ -151,6 +152,8 @@ All shortcuts can be customized in `keymap.json` in the config directory (access
 | `Ins` (macOS: `Cmd+Option+O`) | Toggle Overwrite / Insert Mode (`INS` / `OVR`, or click the status bar pill) |
 | `Alt+Z` (macOS: `Cmd+Option+Z`) | Toggle Word Wrap |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` / `Ctrl+Wheel` | Zoom In / Out / Reset |
+| `F10` | Open the menu bar (arrows move, `Enter` chooses, `Esc` closes) |
+| `Shift+F10` / `Menu` | Open the active tab's context menu |
 | `Esc` | Dismiss open popup / Find bar / multi-cursors, or Quit editor |
 
 ---

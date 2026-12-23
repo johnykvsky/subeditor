@@ -49,7 +49,7 @@ pub fn render_frame(
         render_palette(canvas, text_engine, state, layout, true);
     }
     if menu_state.is_open() {
-        render_menu_dropdowns(canvas, text_engine, state, menu_state, layout, mouse_pos);
+        render_menu_dropdowns(canvas, text_engine, state, menu_state, layout);
     }
     if menu_state.tab_context.is_some() {
         render_menu_popup(
@@ -61,7 +61,7 @@ pub fn render_frame(
             &layout.tab_ctx_entries,
             &layout.tab_ctx_item_rects,
             None,
-            mouse_pos,
+            menu_state.selected,
         );
     }
     if state.confirm_close.is_some() {
@@ -114,7 +114,6 @@ fn render_menu_dropdowns(
     state: &EditorState,
     menu_state: &MenuState,
     layout: &UiLayout,
-    mouse_pos: (f32, f32),
 ) {
     let Some(open_idx) = menu_state.open_top else {
         return;
@@ -131,7 +130,7 @@ fn render_menu_dropdowns(
         &top.items,
         &layout.menu_item_rects,
         menu_state.open_submenu,
-        mouse_pos,
+        menu_state.selected,
     );
 
     if let Some(sub_idx) = menu_state.open_submenu {
@@ -145,7 +144,7 @@ fn render_menu_dropdowns(
                 items,
                 &layout.submenu_item_rects,
                 None,
-                mouse_pos,
+                menu_state.sub_selected,
             );
         }
     }
@@ -160,7 +159,7 @@ fn render_menu_popup(
     entries: &[MenuEntry],
     item_rects: &[(usize, Rect)],
     active_sub_idx: Option<usize>,
-    mouse_pos: (f32, f32),
+    selected: Option<usize>,
 ) {
     if box_rect.w <= 0 || box_rect.h <= 0 {
         return;
@@ -196,8 +195,7 @@ fn render_menu_popup(
                 checked,
                 ..
             } => {
-                let hover = rect.contains(mouse_pos.0, mouse_pos.1);
-                if hover {
+                if selected == Some(idx) {
                     canvas.fill_rect(rect, t.menu_hover_bg);
                 }
                 let ty = rect.y + (rect.h - layout.px(16.0)) / 2;
@@ -240,7 +238,7 @@ fn render_menu_popup(
                 });
             }
             MenuEntry::Submenu { label, .. } => {
-                let active = active_sub_idx == Some(idx) || rect.contains(mouse_pos.0, mouse_pos.1);
+                let active = active_sub_idx == Some(idx) || selected == Some(idx);
                 if active {
                     canvas.fill_rect(rect, t.menu_hover_bg);
                 }
@@ -963,7 +961,7 @@ fn render_find_panel(
     text_engine: &mut TextEngine,
     state: &EditorState,
     layout: &UiLayout,
-    caret_visible: bool,
+    focused: bool,
 ) {
     let t = &state.theme;
     canvas.fill_rect(layout.find_panel, t.panel_bg);
@@ -975,7 +973,8 @@ fn render_find_panel(
     let ui_font = 12.5 * layout.scale;
 
     // Draw Find input box
-    let find_focused = state.find.focus == FindFocus::FindInput && !state.palette.visible;
+    let find_focused =
+        focused && state.find.focus == FindFocus::FindInput && !state.palette.visible;
     let count_badge = if let Some(ref _err) = state.find.regex_error {
         "Regex err".to_string()
     } else if state.find.find_input.text.is_empty() {
@@ -994,13 +993,14 @@ fn render_find_panel(
         "Find... (Shift+Enter for newline)",
         &count_badge,
         find_focused,
-        caret_visible,
+        focused,
         t,
         layout,
     );
 
     if state.find.show_replace {
-        let rep_focused = state.find.focus == FindFocus::ReplaceInput && !state.palette.visible;
+        let rep_focused =
+            focused && state.find.focus == FindFocus::ReplaceInput && !state.palette.visible;
         draw_mini_input(
             canvas,
             text_engine,
@@ -1009,7 +1009,7 @@ fn render_find_panel(
             "Replace with...",
             "",
             rep_focused,
-            caret_visible,
+            focused,
             t,
             layout,
         );
@@ -1489,7 +1489,7 @@ mod tests {
         let menu_state = MenuState {
             open_top: Some(0),
             open_submenu: Some(4), // File -> Reopen with Encoding
-            tab_context: None,
+            ..MenuState::default()
         };
         let char_w = text_engine.measure_mono_cell("monospace", 14.0);
         let layout = UiLayout::compute(&state, &menu_state, w as i32, h as i32, 1.0, char_w);
@@ -1555,9 +1555,8 @@ mod tests {
         // 3. Pinned tab + Right-click Tab Context Menu + Unsaved-changes modal + Scrollbar ticks
         state.toggle_pin_tab(0);
         let tab_ctx_menu = MenuState {
-            open_top: None,
-            open_submenu: None,
             tab_context: Some((0, 40, 58)),
+            ..MenuState::default()
         };
         let layout_ctx = UiLayout::compute(&state, &tab_ctx_menu, w as i32, h as i32, 1.0, char_w);
         {
