@@ -304,6 +304,11 @@ mod tests {
         assert_eq!(waiting.join().unwrap(), Forward::Delivered);
 
         drop(guard);
-        assert!(try_lock_primary().is_some());
+        // A child process being spawned by another test may briefly hold a copy of the lock
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while try_lock_primary().is_none() {
+            assert!(Instant::now() < deadline, "the lock was not released");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
