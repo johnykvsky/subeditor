@@ -199,6 +199,9 @@ pub struct UiTheme {
     pub syntax: SyntaxPalette,
 }
 
+/// Value of the `theme` setting that follows the light or dark setting of the desktop.
+pub const AUTO_THEME: &str = "Auto";
+
 impl UiTheme {
     /// Authentic Sublime Text 4 Mariana + Adaptive Dark color scheme.
     pub fn dark_mariana() -> Self {
@@ -353,6 +356,19 @@ impl UiTheme {
         t
     }
 
+    /// The theme for the `theme` setting. `system_dark` is what the desktop uses, if known.
+    pub fn for_setting(setting: &str, system_dark: Option<bool>) -> Self {
+        match (Self::is_auto(setting), system_dark) {
+            (true, Some(false)) => Self::light_clean(),
+            (true, _) => Self::dark_mariana(),
+            (false, _) => Self::by_name(setting),
+        }
+    }
+
+    pub fn is_auto(setting: &str) -> bool {
+        setting.trim().eq_ignore_ascii_case(AUTO_THEME)
+    }
+
     pub fn solarized_dark() -> Self {
         let mut t = Self::dark_mariana();
         t.name = "Dark (Solarized)".into();
@@ -383,8 +399,10 @@ impl UiTheme {
         }
     }
 
-    pub fn builtin_names() -> &'static [&'static str] {
+    /// What the user can choose from.
+    pub fn choices() -> &'static [&'static str] {
         &[
+            AUTO_THEME,
             "Dark (Mariana)",
             "Dark (Monokai)",
             "Dark (Solarized)",

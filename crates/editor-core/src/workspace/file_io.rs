@@ -1,6 +1,6 @@
 //! Saving, and loading files on background threads; applying background results.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -14,11 +14,37 @@ use super::{
     ASYNC_LOAD_MIN_BYTES,
 };
 
+/// `path` without symlinks, so that one file never gets two tabs. The file may not exist yet.
+pub(super) fn resolve(path: PathBuf) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    match (path.parent().map(Path::canonicalize), path.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => path,
+    }
+}
+
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 impl EditorState {
     /// The user picked `path` in the Save As dialog for the active tab.
     pub fn finish_save_as(&mut self, path: PathBuf) -> UiRequest {
+        let doc_id = self.active_doc().id;
+        self.finish_save_as_for(doc_id, path)
+    }
+
+    /// Like `finish_save_as`, for the tab the dialog was opened for: another one may have become
+    /// active while the dialog was open.
+    pub fn finish_save_as_for(&mut self, doc_id: u64, path: PathBuf) -> UiRequest {
         let then = self.pending_close_after_save_as.take();
-        let idx = self.active_tab;
+        let Some(idx) = self.documents.iter().position(|d| d.id == doc_id) else {
+            self.set_status("Not saved: the tab was closed");
+            return UiRequest::None;
+        };
+        let path = resolve(path);
         self.save_doc(idx, SaveTarget::As(path), then)
     }
 
@@ -153,7 +179,10 @@ impl EditorState {
                     self.documents[idx].set_syntax(detected, &theme_syn);
                 }
             }
-            if ticket.path == user_settings_path() || ticket.path == user_keymap_path() {
+            if [user_settings_path(), user_keymap_path()]
+                .iter()
+                .any(|p| is_same_file(p, &ticket.path))
+            {
                 self.reload_config();
             }
         }

@@ -34,7 +34,6 @@ pub enum CursorMove {
     Down,
     Home,
     End,
-    LineStart,
     DocStart,
     DocEnd,
     PageUp(usize),
@@ -182,6 +181,8 @@ pub struct Document {
     pub decode_lossy: bool,
     /// `version` at which a save over the undecodable bytes was refused once.
     decode_lossy_warned: Option<u64>,
+    /// Write-protected file the user has been asked about; saving again replaces it.
+    read_only_warned: Option<PathBuf>,
     /// Disk mtime already reported by `check_external_change`.
     noticed_mtime: Option<SystemTime>,
     /// Encoding the user picked for this file; reloads use it instead of detecting again.
@@ -236,6 +237,7 @@ impl Document {
             lossy_warned: None,
             decode_lossy: false,
             decode_lossy_warned: None,
+            read_only_warned: None,
             noticed_mtime: None,
             chosen_encoding: None,
             mixed_line_endings: false,
@@ -417,8 +419,8 @@ impl Document {
             return title.clone();
         }
         if let Some(ref p) = self.file_path {
-            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                return name.to_string();
+            if let Some(name) = p.file_name() {
+                return name.to_string_lossy().into_owned();
             }
         }
         "Untitled".to_string()
@@ -609,6 +611,17 @@ impl Document {
         Err("File changed on disk! Save again to overwrite, or press F5 to reload".into())
     }
 
+    /// Refuse the first save over a write-protected file. A save puts a new file in its place, which
+    /// the system allows although the file itself can't be written.
+    fn confirm_read_only(&mut self, path: &Path) -> Result<(), String> {
+        let protected = fs::metadata(path).is_ok_and(|m| m.permissions().readonly());
+        if !protected || self.read_only_warned.as_deref() == Some(path) {
+            return Ok(());
+        }
+        self.read_only_warned = Some(path.to_path_buf());
+        Err("Not saved: the file is read-only. Save again to replace it anyway".into())
+    }
+
     /// Refuse the first save that would write `U+FFFD` over bytes that couldn't be decoded when the
     /// file was read. Saving again with the same text confirms.
     fn confirm_decode_loss(&mut self) -> Result<(), String> {
@@ -686,6 +699,7 @@ impl Document {
         if !is_save_as {
             self.confirm_overwrite().map_err(SaveError::Refused)?;
         }
+        self.confirm_read_only(&path).map_err(SaveError::Refused)?;
         // Writing elsewhere leaves the original bytes intact
         if self.file_path.as_ref() == Some(&path) {
             self.confirm_decode_loss().map_err(SaveError::Refused)?;
@@ -1098,67 +1112,6 @@ impl Document {
         self.apply_edits_atomic(edits, None, mk);
     }
 
-    /// Delete from each caret back to the start of its line (Cmd+Backspace on macOS).
-    /// A caret already at the line start deletes the preceding line break.
-    pub fn backspace_to_line_start(&mut self) {
-        if self.read_only {
-            return;
-        }
-        let edits: Vec<(usize, usize, String)> = self
-            .selections
-            .selections()
-            .iter()
-            .filter_map(|s| {
-                if !s.is_empty() {
-                    Some((s.start(), s.end(), String::new()))
-                } else if s.head > 0 {
-                    let (line, _) = self.buffer.char_to_line_col(s.head);
-                    let line_start = self.buffer.line_start_char(line);
-                    let target = if s.head > line_start {
-                        line_start
-                    } else {
-                        self.buffer.prev_grapheme_boundary(s.head)
-                    };
-                    Some((target, s.head, String::new()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        self.apply_edits_atomic(edits, None, None);
-    }
-
-    /// Delete from each caret to the end of its line (Cmd+Delete on macOS).
-    /// A caret already at the line end deletes the following line break.
-    pub fn delete_to_line_end(&mut self) {
-        if self.read_only {
-            return;
-        }
-        let len = self.buffer.len_chars();
-        let edits: Vec<(usize, usize, String)> = self
-            .selections
-            .selections()
-            .iter()
-            .filter_map(|s| {
-                if !s.is_empty() {
-                    Some((s.start(), s.end(), String::new()))
-                } else if s.head < len {
-                    let (line, _) = self.buffer.char_to_line_col(s.head);
-                    let line_end = self.buffer.line_end_char_no_eol(line);
-                    let target = if line_end > s.head {
-                        line_end
-                    } else {
-                        self.buffer.next_grapheme_boundary(s.head)
-                    };
-                    Some((s.head, target, String::new()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        self.apply_edits_atomic(edits, None, None);
-    }
-
     pub fn delete_forward(&mut self, by_word: bool) {
         if self.read_only {
             return;
@@ -1285,11 +1238,6 @@ impl Document {
                     pref = None;
                     let (line, _) = self.buffer.char_to_line_col(sel.head);
                     self.buffer.line_end_char_no_eol(line)
-                }
-                CursorMove::LineStart => {
-                    pref = None;
-                    let (line, _) = self.buffer.char_to_line_col(sel.head);
-                    self.buffer.line_start_char(line)
                 }
                 CursorMove::DocStart => {
                     pref = None;
@@ -1891,37 +1839,5 @@ mod tests {
         doc.selections = SelectionSet::single(doc.buffer.line_col_to_char(2, 0));
         doc.move_lines_up();
         assert_eq!(doc.buffer.to_string_full(), "alpha\nbeta\nalpha\ngamma");
-    }
-
-    #[test]
-    fn test_line_start_and_line_delete() {
-        let settings = Settings::default();
-        let mut doc = Document::new_untitled(1, &settings, "base16-ocean.dark");
-        doc.buffer = TextBuffer::from_str("  abc\ndef\nghi");
-        doc.selections = SelectionSet::single(doc.buffer.line_col_to_char(0, 4));
-
-        // LineStart ignores indentation (unlike Home, which stops at the indent)
-        doc.move_cursors(CursorMove::LineStart, false, false);
-        assert_eq!(doc.selections.primary().head, 0);
-
-        // Backspace to line start removes the indentation and text before the caret
-        doc.selections = SelectionSet::single(doc.buffer.line_col_to_char(0, 4));
-        doc.backspace_to_line_start();
-        assert_eq!(doc.buffer.to_string_full(), "c\ndef\nghi");
-
-        // At the line start it joins with the previous line
-        doc.selections = SelectionSet::single(doc.buffer.line_col_to_char(1, 0));
-        doc.backspace_to_line_start();
-        assert_eq!(doc.buffer.to_string_full(), "cdef\nghi");
-
-        // Delete to line end removes the remaining line text
-        doc.selections = SelectionSet::single(doc.buffer.line_col_to_char(0, 1));
-        doc.delete_to_line_end();
-        assert_eq!(doc.buffer.to_string_full(), "c\nghi");
-
-        // At the line end it deletes the line break
-        doc.selections = SelectionSet::single(doc.buffer.line_col_to_char(0, 1));
-        doc.delete_to_line_end();
-        assert_eq!(doc.buffer.to_string_full(), "cghi");
     }
 }

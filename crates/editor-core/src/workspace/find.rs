@@ -240,7 +240,15 @@ impl EditorState {
             self.set_status("No matches found");
             return;
         }
-        let from = self.active_doc().selections.primary().end();
+        let sel = self.active_doc().selections.primary();
+        // Already on an empty match (`^`, `$`): it would be found again and again
+        let on_empty_match = sel.is_empty()
+            && self
+                .find
+                .matches
+                .iter()
+                .any(|m| m.start == m.end && m.start == sel.end());
+        let from = sel.end() + usize::from(on_empty_match);
         if let Some(idx) =
             search::find_next_index(&self.find.matches, from, self.find.options.wrap_around)
         {

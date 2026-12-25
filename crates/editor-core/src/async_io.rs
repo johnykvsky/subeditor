@@ -11,6 +11,7 @@ use encoding_rs::CoderResult;
 use ropey::{Rope, RopeBuilder};
 
 use crate::buffer::TextBuffer;
+use crate::config::{config_dir, create_private_dir, create_private_file};
 use crate::document::{SaveJob, SaveTicket};
 use crate::encoding::{detect_encoding, EncodingId, LineEnding};
 use crate::search::{self, CancellableSearchError, SearchMatch, SearchOptions, MAX_FIND_MATCHES};
@@ -255,6 +256,9 @@ where
         return Err(LoadFailure::Cancelled);
     }
 
+    if let Some(why) = not_a_file(path) {
+        return Err(LoadFailure::Error(why));
+    }
     let mut file = File::open(path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             LoadFailure::NotFound
@@ -749,108 +753,156 @@ pub fn spawn_file_load(
     });
 }
 
+/// Why `path` can't be opened or saved as text, if it is there and isn't a regular file. Reading a
+/// named pipe would wait for a writer, possibly forever.
+fn not_a_file(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.is_file() {
+        return None;
+    }
+    let what = if meta.is_dir() {
+        "a folder"
+    } else {
+        "a pipe or device"
+    };
+    Some(format!("{} is {what}, not a file", path.display()))
+}
+
 /// Stream-encode and write a `ropey::Rope` snapshot to `path` without allocating full-buffer strings.
-/// Uses atomic temp-file + `sync_data` + `rename` for regular single-link files, and safe in-place
-/// writing for symlinks / hardlinks / restricted directories.
+/// Uses atomic temp-file + `sync_data` + `rename` for regular single-link files (also behind a
+/// symlink), and in-place writing with a safety copy for hardlinks / restricted directories.
 pub fn save_rope_streaming(
     rope: &Rope,
     path: &Path,
     enc: EncodingId,
     eol: LineEnding,
 ) -> Result<SavedFileMeta, String> {
-    let sym_meta = fs::symlink_metadata(path).ok();
-    let is_symlink = sym_meta
-        .as_ref()
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false);
-    #[cfg(unix)]
-    let has_hardlinks = {
-        use std::os::unix::fs::MetadataExt;
-        sym_meta.as_ref().map(|m| m.nlink() > 1).unwrap_or(false)
-    };
-    #[cfg(not(unix))]
-    let has_hardlinks = false;
-
-    let existing = fs::metadata(path).ok();
-
-    // Write a sibling temp file and rename it over the original (not for symlinks or hardlinks,
-    // and not when the original's owner or extended attributes - ACLs, SELinux label, ... - can't
-    // be carried over); otherwise write in place
-    let mut temp_target: Option<(PathBuf, File)> = None;
-    if !is_symlink && !has_hardlinks {
-        if let Some(parent) = path.parent() {
-            let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_name = format!(".subnotepad_save_{}_{}.tmp", std::process::id(), seq);
-            let tmp_path = parent.join(tmp_name);
-            if let Ok(f) = File::create(&tmp_path) {
-                let faithful = match existing {
-                    // Ownership first: chown clears setuid/setgid bits that chmod then restores
-                    Some(ref meta) => {
-                        copy_identity(path, meta, &f)
-                            && f.set_permissions(meta.permissions()).is_ok()
-                    }
-                    None => true,
-                };
-                if faithful {
-                    temp_target = Some((tmp_path, f));
-                } else {
-                    drop(f);
-                    let _ = fs::remove_file(&tmp_path);
-                }
-            }
-        }
+    if let Some(why) = not_a_file(path) {
+        return Err(format!("Save failed: {why}"));
     }
+    // Replace the file a symlink points to, not the link
+    let resolved = path.canonicalize();
+    let path = resolved.as_deref().unwrap_or(path);
+    let write = |file: File| stream_rope_into_file(rope, file, enc, eol);
 
-    let (write_res, final_path_used_tmp) = if let Some((tmp_path, file)) = temp_target {
-        let res = stream_rope_into_file(rope, file, enc, eol);
-        (res, Some(tmp_path))
-    } else {
-        let file = File::create(path).map_err(|e| format!("Save failed: {e}"))?;
-        let res = stream_rope_into_file(rope, file, enc, eol);
-        (res, None)
-    };
-
-    match (write_res, final_path_used_tmp) {
-        (Ok((bytes_written, had_unrepresentable)), Some(tmp_path)) => {
-            if let Err(e) = fs::rename(&tmp_path, path) {
+    let (bytes_written, had_unrepresentable) = match create_temp_beside(path) {
+        Some((tmp_path, file)) => {
+            let written = write(file).map_err(|e| format!("Save failed: {e}"));
+            let renamed = written.and_then(|w| match fs::rename(&tmp_path, path) {
+                Ok(()) => Ok(Some(w)),
+                // The file may be writable but not replaceable (for example in a
+                // sticky directory owned by someone else): write it in place instead.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+                Err(e) => Err(format!("Save rename failed: {e}")),
+            });
+            if !matches!(renamed, Ok(Some(_))) {
                 let _ = fs::remove_file(&tmp_path);
-                if e.kind() != io::ErrorKind::PermissionDenied {
-                    return Err(format!("Save rename failed: {e}"));
-                }
-                // The file may be writable but not replaceable (a macOS ACL denying delete, or
-                // a sticky directory owned by someone else): write it in place instead.
-                let file = File::create(path).map_err(|e| format!("Save failed: {e}"))?;
-                let (bytes_written, had_unrepresentable) =
-                    stream_rope_into_file(rope, file, enc, eol)
-                        .map_err(|e| format!("Save failed: {e}"))?;
-                let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
-                return Ok(SavedFileMeta {
-                    bytes_written,
-                    mtime,
-                    had_unrepresentable,
-                });
             }
-            let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
-            Ok(SavedFileMeta {
-                bytes_written,
-                mtime,
-                had_unrepresentable,
-            })
+            match renamed? {
+                Some(w) => w,
+                None => write_in_place(path, write)?,
+            }
         }
-        (Ok((bytes_written, had_unrepresentable)), None) => {
-            let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
-            Ok(SavedFileMeta {
-                bytes_written,
-                mtime,
-                had_unrepresentable,
-            })
-        }
-        (Err(e), Some(tmp_path)) => {
-            let _ = fs::remove_file(&tmp_path);
-            Err(format!("Save failed: {e}"))
-        }
-        (Err(e), None) => Err(format!("Save failed: {e}")),
+        None => write_in_place(path, write)?,
+    };
+    Ok(SavedFileMeta {
+        bytes_written,
+        mtime: fs::metadata(path).ok().and_then(|m| m.modified().ok()),
+        had_unrepresentable,
+    })
+}
+
+/// A temp file that can take the place of `path`. `None` when the file has to be written in place:
+/// it is a dangling symlink, has hard links, its folder isn't writable, or its owner or extended
+/// attributes (ACLs, SELinux label, ...) can't be carried over.
+fn create_temp_beside(path: &Path) -> Option<(PathBuf, File)> {
+    let sym_meta = fs::symlink_metadata(path).ok();
+    if sym_meta.as_ref().is_some_and(|m| m.is_symlink()) {
+        return None;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if sym_meta.as_ref().is_some_and(|m| m.nlink() > 1) {
+            return None;
+        }
+    }
+    let tmp_path = unique_sibling(path, "save")?;
+    let file = File::create(&tmp_path).ok()?;
+    // Ownership first: chown clears setuid/setgid bits that chmod then restores
+    let faithful = sym_meta.is_none_or(|meta| {
+        copy_identity(path, &meta, &file) && file.set_permissions(meta.permissions()).is_ok()
+    });
+    if faithful {
+        return Some((tmp_path, file));
+    }
+    drop(file);
+    let _ = fs::remove_file(&tmp_path);
+    None
+}
+
+fn unique_sibling(path: &Path, purpose: &str) -> Option<PathBuf> {
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!(".subnotepad_{purpose}_{}_{seq}.tmp", std::process::id());
+    Some(path.parent()?.join(name))
+}
+
+/// Overwrite `path` itself. Its old contents are copied aside first and put back when writing
+/// fails, e.g. because the disk is full.
+fn write_in_place<T>(path: &Path, write: impl FnOnce(File) -> io::Result<T>) -> Result<T, String> {
+    if !path.exists() {
+        return File::create(path)
+            .and_then(write)
+            .map_err(|e| format!("Save failed: {e}"));
+    }
+    // Without truncating, to find out whether it is writable at all
+    File::options()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("Save failed: {e}"))?;
+    let copy = copy_aside(path)
+        .map_err(|e| format!("Save failed: no safety copy of the file could be made: {e}"))?;
+    let error = match File::create(path).and_then(write) {
+        Ok(done) => {
+            let _ = fs::remove_file(&copy);
+            return Ok(done);
+        }
+        Err(e) => e,
+    };
+    Err(match copy_contents(&copy, File::create(path)) {
+        Ok(()) => {
+            let _ = fs::remove_file(&copy);
+            format!("Save failed: {error}. The file still has its old contents")
+        }
+        Err(_) => format!(
+            "Save failed: {error}. The old contents are in {}",
+            copy.display()
+        ),
+    })
+}
+
+/// Copy the contents of `path` to a private file beside it, or else in the recovery directory.
+fn copy_aside(path: &Path) -> io::Result<PathBuf> {
+    let attempt = |copy: PathBuf| {
+        copy_contents(path, create_private_file(&copy))
+            .map(|()| copy.clone())
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&copy);
+            })
+    };
+    if let Some(Ok(copy)) = unique_sibling(path, "old").map(attempt) {
+        return Ok(copy);
+    }
+    let dir = config_dir().join("recovery");
+    create_private_dir(&dir)?;
+    let copy = unique_sibling(&dir.join("file"), "old").ok_or(io::ErrorKind::InvalidInput)?;
+    attempt(copy)
+}
+
+fn copy_contents(from: &Path, to: io::Result<File>) -> io::Result<()> {
+    let mut to = to?;
+    io::copy(&mut File::open(from)?, &mut to)?;
+    sync_to_disk(&to)
 }
 
 /// Give `tmp` the owner and extended attributes of `original`, so renaming it over the original
@@ -946,127 +998,8 @@ mod xattrs {
     }
 }
 
-/// Extended attributes and ACLs on macOS. Keeps Finder tags, colour labels, quarantine flags,
-/// resource forks and the file's ACL when saving via atomic rename.
-#[cfg(target_os = "macos")]
-mod xattrs {
-    use std::ffi::CString;
-    use std::fs::File;
-    use std::io;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-
-    /// Call a size-probing xattr getter: first for the size, then into a buffer of that size.
-    fn read_sized(mut call: impl FnMut(*mut u8, usize) -> isize) -> io::Result<Vec<u8>> {
-        loop {
-            let size = call(std::ptr::null_mut(), 0);
-            if size < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut buf = vec![0u8; size as usize];
-            let got = call(buf.as_mut_ptr(), buf.len());
-            if got >= 0 {
-                buf.truncate(got as usize);
-                return Ok(buf);
-            }
-            let err = io::Error::last_os_error();
-            // ERANGE: the value grew between the two calls, so ask again
-            if err.raw_os_error() != Some(libc::ERANGE) {
-                return Err(err);
-            }
-        }
-    }
-
-    /// Attributes the system manages itself (e.g. `com.apple.provenance`, SIP's
-    /// `com.apple.rootless`) refuse to be set by a normal process. Losing those is expected and
-    /// must not turn an atomic save into an in-place one.
-    fn is_protected(err: &io::Error) -> bool {
-        matches!(
-            err.raw_os_error(),
-            Some(libc::EPERM) | Some(libc::EACCES) | Some(libc::ENOTSUP)
-        )
-    }
-
-    /// Copy every extended attribute of `src` that `dst` doesn't already have with that value,
-    /// then the ACL. ACLs are not extended attributes on macOS, so they go through `fcopyfile`.
-    pub fn copy_all(src: &Path, dst: &File) -> io::Result<()> {
-        copy_xattrs(src, dst)?;
-        copy_acl(src, dst)
-    }
-
-    fn copy_xattrs(src: &Path, dst: &File) -> io::Result<()> {
-        let c_src = CString::new(src.as_os_str().as_bytes())?;
-        // SAFETY: `c_src` is NUL-terminated and `buf` has room for `len` bytes
-        let names = match read_sized(|buf, len| unsafe {
-            libc::listxattr(c_src.as_ptr(), buf.cast(), len, 0)
-        }) {
-            Ok(n) => n,
-            Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let fd = dst.as_raw_fd();
-        for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
-            let c_name = CString::new(name)?;
-            // SAFETY: as above; `fd` stays open for the borrow of `dst`
-            let value = match read_sized(|buf, len| unsafe {
-                libc::getxattr(c_src.as_ptr(), c_name.as_ptr(), buf.cast(), len, 0, 0)
-            }) {
-                Ok(v) => v,
-                // Attribute vanished or is unreadable (e.g. protected); skip it
-                Err(_) => continue,
-            };
-            let current = read_sized(|buf, len| unsafe {
-                libc::fgetxattr(fd, c_name.as_ptr(), buf.cast(), len, 0, 0)
-            });
-            if current.as_ref().is_ok_and(|v| *v == value) {
-                continue; // e.g. a quarantine flag the new file already got
-            }
-            // SAFETY: `value` is a live buffer of `value.len()` bytes
-            let rc = unsafe {
-                libc::fsetxattr(
-                    fd,
-                    c_name.as_ptr(),
-                    value.as_ptr().cast(),
-                    value.len(),
-                    0,
-                    0,
-                )
-            };
-            if rc != 0 {
-                let err = io::Error::last_os_error();
-                if is_protected(&err) {
-                    continue;
-                }
-                return Err(io::Error::new(
-                    err.kind(),
-                    format!("{}: {err}", String::from_utf8_lossy(name)),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn copy_acl(src: &Path, dst: &File) -> io::Result<()> {
-        let src_file = File::open(src)?;
-        // SAFETY: both descriptors are open for the duration of the call; a null state is allowed
-        let rc = unsafe {
-            libc::fcopyfile(
-                src_file.as_raw_fd(),
-                dst.as_raw_fd(),
-                std::ptr::null_mut(),
-                libc::COPYFILE_ACL,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-}
-
 /// Extended attributes on other Unix systems (BSD, ...) are not carried over.
-#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "linux")))]
 mod xattrs {
     pub fn copy_all(_src: &std::path::Path, _dst: &std::fs::File) -> std::io::Result<()> {
         Ok(())
@@ -1538,112 +1471,32 @@ mod tests {
     use super::*;
     use crate::encoding::encode_str;
 
-    /// Saving over a file keeps its extended attributes (Finder tags etc.) and its ACL.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn test_save_keeps_macos_xattrs_and_acl() {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        use std::process::Command;
-
-        let path = tmp("xattr_acl.txt");
-        fs::write(&path, "old").unwrap();
-        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
-        let name = CString::new("com.subnotepad.test").unwrap();
-        let value = b"tag-value";
-        // SAFETY: valid NUL-terminated strings and a live buffer
-        let rc = unsafe {
-            libc::setxattr(
-                c_path.as_ptr(),
-                name.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-                0,
-            )
-        };
-        assert_eq!(rc, 0);
-        let acl_ok = Command::new("/bin/chmod")
-            .args(["+a", "everyone allow read"])
-            .arg(&path)
-            .status()
-            .is_ok_and(|s| s.success());
-        assert!(acl_ok, "could not add a test ACL");
-        let old_ino = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&path).unwrap());
-
-        save_rope_streaming(
-            &Rope::from_str("new"),
-            &path,
-            EncodingId::Utf8,
-            LineEnding::Lf,
-        )
-        .unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
-        // A new inode means the temp file + rename path ran (an in-place fallback would keep
-        // the attributes trivially and prove nothing)
-        let new_ino = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&path).unwrap());
-        assert_ne!(old_ino, new_ino, "save fell back to writing in place");
-
-        let mut buf = [0u8; 64];
-        // SAFETY: as above, `buf` has room for `buf.len()` bytes
-        let got = unsafe {
-            libc::getxattr(
-                c_path.as_ptr(),
-                name.as_ptr(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                0,
-                0,
-            )
-        };
-        assert_eq!(got, value.len() as isize);
-        assert_eq!(&buf[..value.len()], value);
-        let listing = Command::new("/bin/ls")
-            .arg("-le")
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(
-            String::from_utf8_lossy(&listing.stdout).contains("everyone allow read"),
-            "ACL lost: {}",
-            String::from_utf8_lossy(&listing.stdout)
-        );
-        let _ = Command::new("/bin/chmod").arg("-N").arg(&path).status();
-        let _ = fs::remove_file(&path);
-    }
-
-    /// A file that may be written but not replaced (ACL denies delete) is saved in place.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn test_save_falls_back_in_place_when_rename_is_denied() {
-        use std::process::Command;
-
-        let path = tmp("deny_delete.txt");
-        fs::write(&path, "old").unwrap();
-        let acl_ok = Command::new("/bin/chmod")
-            .args(["+a", "everyone deny delete"])
-            .arg(&path)
-            .status()
-            .is_ok_and(|s| s.success());
-        assert!(acl_ok, "could not add a test ACL");
-
-        let res = save_rope_streaming(
-            &Rope::from_str("new"),
-            &path,
-            EncodingId::Utf8,
-            LineEnding::Lf,
-        );
-        let content = fs::read_to_string(&path);
-        let _ = Command::new("/bin/chmod").arg("-N").arg(&path).status();
-        let _ = fs::remove_file(&path);
-        res.unwrap();
-        assert_eq!(content.unwrap(), "new");
-    }
-
     fn tmp(name: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
         p.push(format!("subnotepad_async_{}_{}", std::process::id(), name));
         p
+    }
+
+    /// A failed in-place save (e.g. a full disk) must not cost the user the old file.
+    #[test]
+    fn a_failed_write_in_place_restores_the_old_contents() {
+        let dir = tmp("in_place");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.txt");
+        fs::write(&path, "the old contents").unwrap();
+        let error = write_in_place(&path, |mut file| {
+            file.write_all(b"new")?;
+            Err::<(), _>(io::Error::other("disk full"))
+        })
+        .unwrap_err();
+        assert!(error.contains("disk full"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "the old contents");
+
+        write_in_place(&path, |mut file| file.write_all(b"new")).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        // No copies left behind
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

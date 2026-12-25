@@ -11,9 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 editor-core = { path = "../editor-core" }
-# On a winit upgrade, re-test opening files from Finder / the Dock on macOS: macos_open.rs adds
-# `application:openURLs:` to winit's app delegate at runtime (it warns on stderr if winit
-# starts implementing that method itself)
 winit = "0.30"
 softbuffer = "0.4"
 cosmic-text = "0.19"
@@ -23,9 +20,13 @@ arboard = { version = "3", features = ["wayland-data-control"] }
 notify = "9"
 clap = { version = "4", features = ["derive"] }
 
-# Files opened from Finder / the Dock arrive as an AppKit delegate call, which winit doesn't expose
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
+# To ask the desktop for its light or dark setting
+[target.'cfg(target_os = "linux")'.dependencies]
+futures-util = { version = "0.3", default-features = false }
+zbus = { version = "6.8", default-features = false, features = ["default-rt"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { version = "6.8", default-features = false, features = ["service"] }
 
 [lints]
 workspace = true

@@ -86,6 +86,8 @@ pub struct UndoHistory {
     /// State ID currently being written to disk by an in-flight background save.
     /// Prevents coalescing subsequent keystrokes into the state being saved.
     pending_save_state_id: Option<u64>,
+    /// State below the oldest undo step: `0`, or the last step dropped to stay within budget.
+    base_state_id: u64,
     next_tx_id: u64,
     coalesce_window: Duration,
     /// Bytes of text held by both stacks.
@@ -106,6 +108,7 @@ impl UndoHistory {
             redo_stack: Vec::new(),
             save_state_id: Some(0),
             pending_save_state_id: None,
+            base_state_id: 0,
             next_tx_id: 1,
             coalesce_window: Duration::from_millis(650),
             stored_bytes: 0,
@@ -134,12 +137,17 @@ impl UndoHistory {
             self.stored_bytes -= tx_bytes(&self.undo_stack[drop]);
             drop += 1;
         }
-        // Dropping the oldest steps leaves the newest state id (and so dirty tracking) unchanged
-        self.undo_stack.drain(..drop);
+        // Undoing everything that is left leads to the state after the last dropped step, which is
+        // not the text the history started with
+        if let Some(tx) = self.undo_stack.drain(..drop).next_back() {
+            self.base_state_id = tx.id;
+        }
     }
 
     pub fn current_state_id(&self) -> u64 {
-        self.undo_stack.last().map(|tx| tx.id).unwrap_or(0)
+        self.undo_stack
+            .last()
+            .map_or(self.base_state_id, |tx| tx.id)
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -183,6 +191,7 @@ impl UndoHistory {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.stored_bytes = 0;
+        self.base_state_id = 0;
         self.save_state_id = Some(0);
         self.pending_save_state_id = None;
     }
@@ -417,6 +426,26 @@ mod tests {
             merge_kind: None,
             timestamp: Instant::now(),
         });
+    }
+
+    #[test]
+    fn undoing_to_the_oldest_kept_step_is_not_the_saved_text() {
+        let mut buf = TextBuffer::new();
+        let mut hist = UndoHistory::new();
+        hist.set_budget_bytes(10);
+        for _ in 0..5 {
+            insert_tx(&mut hist, &mut buf, 0, "abcd");
+        }
+        while hist.undo(&mut buf).is_some() {}
+        assert_eq!(buf.to_string_full(), "abcd".repeat(3));
+        assert!(hist.is_dirty());
+
+        // That state can be saved and recognised again
+        hist.mark_saved();
+        hist.redo(&mut buf);
+        assert!(hist.is_dirty());
+        hist.undo(&mut buf);
+        assert!(!hist.is_dirty());
     }
 
     #[test]

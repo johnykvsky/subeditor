@@ -16,7 +16,7 @@ use crate::document::{CursorMove, Document};
 use crate::encoding::{EncodingId, LineEnding};
 use crate::search::{SearchMatch, SearchOptions};
 use crate::session;
-use crate::syntax::{SyntaxManager, UiTheme};
+use crate::syntax::{SyntaxManager, UiTheme, AUTO_THEME};
 
 mod commands;
 mod file_io;
@@ -557,54 +557,26 @@ struct IpcHeader {
     ack: bool,
 }
 
-/// File names as JSON strings, or as byte arrays when they aren't valid UTF-8.
 mod ipc_paths {
     use std::path::PathBuf;
 
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::json_path::JsonPath;
 
     type Target<P> = (P, Option<usize>, Option<usize>);
 
-    #[derive(Serialize, Deserialize)]
-    #[serde(untagged)]
-    enum WirePath {
-        Text(String),
-        Bytes(Vec<u8>),
-    }
-
     pub fn serialize<S: Serializer>(files: &[Target<PathBuf>], s: S) -> Result<S::Ok, S::Error> {
-        let wire: Vec<Target<WirePath>> = files
-            .iter()
-            .map(|(p, line, col)| {
-                let p = match p.to_str() {
-                    Some(text) => WirePath::Text(text.into()),
-                    None => WirePath::Bytes(p.as_os_str().as_encoded_bytes().to_vec()),
-                };
-                (p, *line, *col)
-            })
-            .collect();
-        wire.serialize(s)
+        s.collect_seq(
+            files
+                .iter()
+                .map(|(p, line, col)| (JsonPath(p.clone()), line, col)),
+        )
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Target<PathBuf>>, D::Error> {
-        Vec::<Target<WirePath>>::deserialize(d)?
-            .into_iter()
-            .map(|(p, line, col)| {
-                let p = match p {
-                    WirePath::Text(text) => PathBuf::from(text),
-                    #[cfg(unix)]
-                    WirePath::Bytes(b) => {
-                        use std::os::unix::ffi::OsStringExt;
-                        std::ffi::OsString::from_vec(b).into()
-                    }
-                    #[cfg(not(unix))]
-                    WirePath::Bytes(_) => {
-                        return Err(serde::de::Error::custom("unsupported file name"))
-                    }
-                };
-                Ok((p, line, col))
-            })
-            .collect()
+        let files = Vec::<Target<JsonPath>>::deserialize(d)?;
+        Ok(files.into_iter().map(|(p, l, c)| (p.0, l, c)).collect())
     }
 }
 
@@ -612,6 +584,8 @@ pub struct EditorState {
     pub settings: Settings,
     pub keymap: Keymap,
     pub theme: UiTheme,
+    /// Whether the desktop is dark, for the "Auto" theme. `None` while that isn't known.
+    system_dark: Option<bool>,
     pub syntax_mgr: SyntaxManager,
     pub documents: Vec<Document>,
     pub active_tab: usize,
@@ -678,7 +652,7 @@ impl EditorState {
     ) -> Self {
         let (settings, settings_err) = ensure_and_load_settings();
         let (keymap, keymap_err) = Keymap::load_with_user_overrides();
-        let theme = UiTheme::by_name(&settings.theme);
+        let theme = UiTheme::for_setting(&settings.theme, None);
         let syntax_mgr = SyntaxManager::new();
         let mut next_doc_id = 1u64;
 
@@ -774,6 +748,7 @@ impl EditorState {
             settings,
             keymap,
             theme,
+            system_dark: None,
             syntax_mgr,
             documents,
             active_tab,
@@ -917,23 +892,24 @@ impl EditorState {
         {
             return;
         }
-        let Some(sink) = self.async_sink.clone() else {
-            if let Err(e) = self.save_session() {
-                self.set_status(e);
-            }
-            return;
-        };
-        match self.session_writer.prepare_background(
+        let result = match self.session_writer.prepare_background(
             &config_dir(),
             &self.documents,
             self.active_tab,
             &self.recent_files,
             true,
         ) {
-            Ok(job) => {
-                std::thread::spawn(move || sink(AsyncEvent::SessionSaved(job.run())));
-            }
-            Err(e) => self.set_status(format!("Could not back up unsaved changes: {e}")),
+            Ok(job) => match self.async_sink.clone() {
+                Some(sink) => {
+                    std::thread::spawn(move || sink(AsyncEvent::SessionSaved(job.run())));
+                    Ok(())
+                }
+                None => self.session_writer.commit(job.run()),
+            },
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            self.set_status(format!("Could not back up unsaved changes: {e}"));
         }
     }
 
@@ -945,12 +921,9 @@ impl EditorState {
 
     /// Switch the theme and remember it in settings.json.
     pub fn set_theme(&mut self, name: &str) {
-        self.theme = UiTheme::by_name(name);
-        self.settings.theme = self.theme.name.to_string();
-        let theme_syn = self.theme.syntax_theme_name.clone();
-        for doc in &mut self.documents {
-            doc.update_theme(&theme_syn);
-        }
+        self.settings.theme = name.to_string();
+        self.apply_theme();
+        self.settings.theme = self.theme_choice().to_string();
         let theme = self.settings.theme.clone();
         match save_theme_setting(&theme) {
             Ok(()) => {
@@ -958,6 +931,37 @@ impl EditorState {
                 self.settings_on_disk.theme = theme;
             }
             Err(e) => self.set_status(format!("Theme: {theme} (not remembered: {e})")),
+        }
+    }
+
+    /// The entry of `UiTheme::choices` in use.
+    pub fn theme_choice(&self) -> &str {
+        if self.follows_system_theme() {
+            AUTO_THEME
+        } else {
+            &self.theme.name
+        }
+    }
+
+    pub fn follows_system_theme(&self) -> bool {
+        UiTheme::is_auto(&self.settings.theme)
+    }
+
+    /// The desktop uses a dark theme, a light one, or doesn't say.
+    pub fn set_system_dark(&mut self, dark: Option<bool>) {
+        if self.system_dark != dark {
+            self.system_dark = dark;
+            if self.follows_system_theme() {
+                self.apply_theme();
+            }
+        }
+    }
+
+    fn apply_theme(&mut self) {
+        self.theme = UiTheme::for_setting(&self.settings.theme, self.system_dark);
+        let theme_syn = self.theme.syntax_theme_name.clone();
+        for doc in &mut self.documents {
+            doc.update_theme(&theme_syn);
         }
     }
 
@@ -981,7 +985,7 @@ impl EditorState {
         let prev_syntax_enabled = self.settings.syntax_highlighting;
         let (new_settings, s_err) = ensure_and_load_settings();
         let (new_keymap, k_err) = Keymap::load_with_user_overrides();
-        let new_theme = UiTheme::by_name(&new_settings.theme);
+        let new_theme = UiTheme::for_setting(&new_settings.theme, self.system_dark);
 
         self.settings_on_disk = new_settings.clone();
         self.settings = new_settings;

@@ -42,11 +42,12 @@ pub fn render_frame(
             state,
             layout,
             find_focused && !menu_state.has_any_popup() && state.confirm_close.is_none(),
+            mouse_pos,
         );
     }
     render_status_bar(canvas, text_engine, state, layout, mouse_pos);
     if state.palette.visible {
-        render_palette(canvas, text_engine, state, layout, true);
+        render_palette(canvas, text_engine, state, layout, true, mouse_pos);
     }
     if menu_state.is_open() {
         render_menu_dropdowns(canvas, text_engine, state, menu_state, layout);
@@ -962,6 +963,7 @@ fn render_find_panel(
     state: &EditorState,
     layout: &UiLayout,
     focused: bool,
+    mouse_pos: (f32, f32),
 ) {
     let t = &state.theme;
     canvas.fill_rect(layout.find_panel, t.panel_bg);
@@ -1036,13 +1038,17 @@ fn render_find_panel(
         } else {
             t.button_bg
         };
-        canvas.fill_rect(rect, bg);
-        canvas.stroke_rect(rect, 1, t.panel_border);
         let fg = if active && !t.is_dark {
             Rgba::rgb(255, 255, 255)
         } else {
             t.button_fg
         };
+        canvas.fill_rect(rect, bg);
+        if rect.contains(mouse_pos.0, mouse_pos.1) {
+            // A tint of the text colour shows on any theme, and on buttons that are on
+            canvas.fill_rect(rect, Rgba::rgba(fg.r, fg.g, fg.b, 45));
+        }
+        canvas.stroke_rect(rect, 1, t.panel_border);
         let tx = rect.x + layout.px(7.0);
         let ty = rect.y + (rect.h - layout.px(16.0)) / 2;
         canvas.with_clip(rect, |c| {
@@ -1286,6 +1292,7 @@ fn render_palette(
     state: &EditorState,
     layout: &UiLayout,
     caret_visible: bool,
+    mouse_pos: (f32, f32),
 ) {
     let t = &state.theme;
     // Soft shadow behind floating palette
@@ -1326,6 +1333,11 @@ fn render_palette(
         let is_sel = idx == state.palette.selected;
         if is_sel {
             canvas.fill_rect(rect, t.palette_selected_bg);
+        }
+        if rect.contains(mouse_pos.0, mouse_pos.1) {
+            // Weaker than the selected row, which Enter runs
+            let c = t.editor_fg;
+            canvas.fill_rect(rect, Rgba::rgba(c.r, c.g, c.b, 25));
         }
         let ty = rect.y + (rect.h - layout.px(17.0)) / 2;
         let label_fg = if is_sel { t.tab_fg } else { t.editor_fg };
@@ -1597,6 +1609,52 @@ mod tests {
                 false,
                 (500.0, 320.0),
             );
+        }
+    }
+
+    #[test]
+    fn buttons_and_palette_rows_show_which_one_is_under_the_mouse() {
+        editor_core::test_support::isolate_config_dir();
+        let mut state = EditorState::new(&[]);
+        state.open_find_panel(true);
+        check_hover(&mut state, |layout| {
+            layout.find_buttons.iter().map(|b| b.1).collect()
+        });
+        state.open_palette(PaletteMode::ReopenEncoding);
+        check_hover(&mut state, |layout| {
+            layout.palette_items.iter().map(|i| i.1).collect()
+        });
+    }
+
+    /// Each of these places must look different with the mouse on it.
+    fn check_hover(state: &mut EditorState, places: impl Fn(&UiLayout) -> Vec<Rect>) {
+        let mut text_engine = TextEngine::new();
+        let (w, h) = (1024usize, 640usize);
+        let menu = MenuState::default();
+        let char_w = text_engine.measure_mono_cell("monospace", 14.0);
+        let layout = UiLayout::compute(state, &menu, w as i32, h as i32, 1.0, char_w);
+        let mut render = |mouse: (f32, f32)| {
+            let mut pixels = vec![0u32; w * h];
+            let mut canvas = Canvas::new(&mut pixels, w, h);
+            render_frame(
+                &mut canvas,
+                &mut text_engine,
+                state,
+                &menu,
+                &layout,
+                true,
+                true,
+                mouse,
+            );
+            pixels
+        };
+        let away = render((-1.0, -1.0));
+        let places = places(&layout);
+        assert!(!places.is_empty());
+        for r in places {
+            let over = render(((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32));
+            let corner = (r.y + 2) as usize * w + (r.x + 2) as usize;
+            assert_ne!(over[corner], away[corner]);
         }
     }
 

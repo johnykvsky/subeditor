@@ -157,6 +157,12 @@ impl CompiledQuery {
             dst
         };
 
+        // The buffer holds only `\n`; saving writes the file's own line endings
+        let raw = if raw.contains('\r') {
+            raw.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            raw
+        };
         Ok(if options.preserve_case {
             apply_preserve_case(&haystack[start..end], &raw)
         } else {
@@ -165,7 +171,7 @@ impl CompiledQuery {
     }
 }
 
-/// Supports `\n`, `\t`, `\r`, `\\`, and `\1`..`\9` (converted to `${1}` for `regex` crate).
+/// Supports `\n`, `\t`, `\r` (a line break as well), `\\`, and `\1`..`\9` (converted to `${1}` for `regex` crate).
 fn unescape_regex_replacement(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();

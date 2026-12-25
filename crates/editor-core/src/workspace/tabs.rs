@@ -7,6 +7,7 @@ use crate::buffer::TextBuffer;
 use crate::document::{Document, SaveTarget};
 use crate::encoding::{decode_bytes, detect_encoding, LineEnding};
 
+use super::file_io::resolve;
 use super::{
     CloseContinuation, ConfirmAction, ConfirmChoice, ConfirmCloseState, EditorState,
     IpcOpenRequest, UiRequest,
@@ -174,6 +175,7 @@ impl EditorState {
             return opened;
         }
 
+        let path = resolve(path);
         if let Some(idx) = self
             .documents
             .iter()

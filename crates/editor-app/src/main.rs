@@ -1,16 +1,18 @@
 mod canvas;
 mod ipc;
 mod layout;
-#[cfg(target_os = "macos")]
-mod macos_open;
 mod menu;
 mod platform;
 mod renderer;
+#[cfg(target_os = "linux")]
+mod system_theme;
 
 use std::cell::Cell;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,6 +21,7 @@ use arboard::Clipboard;
 use clap::Parser;
 use editor_core::{
     config::{config_dir, user_keymap_path, user_settings_path},
+    window_state::WindowState,
     AsyncEvent, AsyncSink, Command, ConfirmChoice, CursorMove, Document, EditorState, FindFocus,
     IpcOpenRequest, KeyStroke, PaletteAction, PaletteMode, Rgba, Selection, SelectionSet,
     UiRequest,
@@ -55,7 +58,7 @@ fn app_icon() -> Option<winit::window::Icon> {
 
 /// Sets the Wayland app id / X11 WM_CLASS to `subnotepad` so desktops match the
 /// window to `subnotepad.desktop` (and therefore to its icon).
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(unix)]
 fn with_app_id(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
     use winit::platform::wayland::WindowAttributesExtWayland;
     use winit::platform::x11::WindowAttributesExtX11;
@@ -63,7 +66,7 @@ fn with_app_id(attrs: winit::window::WindowAttributes) -> winit::window::WindowA
     WindowAttributesExtX11::with_name(attrs, "subnotepad", "subnotepad")
 }
 
-#[cfg(not(all(unix, not(target_os = "macos"))))]
+#[cfg(not(unix))]
 fn with_app_id(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
     attrs
 }
@@ -84,7 +87,7 @@ struct CliArgs {
     wait: bool,
 
     /// Files to open (supports file:line, file:line:col, and '-' to read from stdin)
-    files: Vec<String>,
+    files: Vec<OsString>,
 }
 
 fn resolve_abs_path(p: PathBuf) -> PathBuf {
@@ -97,37 +100,49 @@ fn resolve_abs_path(p: PathBuf) -> PathBuf {
     }
 }
 
-fn parse_file_arg(raw: &str) -> (PathBuf, Option<usize>, Option<usize>) {
-    let p = PathBuf::from(raw);
-    if p.exists() {
-        return (resolve_abs_path(p), None, None);
-    }
-    // Try parsing file:line:col or file:line from right
-    let parts: Vec<&str> = raw.rsplitn(3, ':').collect();
-    if parts.len() == 3 {
-        if let (Ok(col), Ok(line)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>()) {
-            return (
-                resolve_abs_path(PathBuf::from(parts[2])),
-                Some(line),
-                Some(col),
-            );
+fn parse_file_arg(raw: &OsStr) -> (PathBuf, Option<usize>, Option<usize>) {
+    let whole = Path::new(raw);
+    if !whole.exists() {
+        // Try file:line:col, then file:line
+        if let Some((rest, last)) = split_number(raw) {
+            return match split_number(rest) {
+                Some((file, line)) => (resolve_abs_path(file.into()), Some(line), Some(last)),
+                None => (resolve_abs_path(rest.into()), Some(last), None),
+            };
         }
     }
-    if parts.len() >= 2 {
-        let mut r = raw.rsplitn(2, ':');
-        let last = r.next().unwrap_or("");
-        let rest = r.next().unwrap_or("");
-        if let Ok(line) = last.parse::<usize>() {
-            if !rest.is_empty() {
-                return (resolve_abs_path(PathBuf::from(rest)), Some(line), None);
-            }
-        }
-    }
-    (resolve_abs_path(p), None, None)
+    (resolve_abs_path(whole.into()), None, None)
+}
+
+/// Split `name:12` into `name` and `12`.
+fn split_number(raw: &OsStr) -> Option<(&OsStr, usize)> {
+    let bytes = raw.as_bytes();
+    let colon = bytes.iter().rposition(|&b| b == b':').filter(|&i| i > 0)?;
+    let number = std::str::from_utf8(&bytes[colon + 1..]).ok()?;
+    Some((OsStr::from_bytes(&bytes[..colon]), number.parse().ok()?))
+}
+
+/// The contents of `<(command)`, which the shell passes as the path of a pipe that exists only for
+/// this process: a running window couldn't open it.
+fn read_process_substitution(path: &Path) -> Option<std::io::Result<Vec<u8>>> {
+    use std::os::unix::fs::FileTypeExt;
+    let ours = path.starts_with("/dev/fd") || path.starts_with("/proc/self/fd");
+    let is_pipe = std::fs::metadata(path).is_ok_and(|m| m.file_type().is_fifo());
+    (ours && is_pipe).then(|| std::fs::read(path))
+}
+
+/// What the user chose in a native file dialog; no path when it was cancelled.
+enum DialogResult {
+    Open(Vec<PathBuf>),
+    SaveAs { doc_id: u64, path: Option<PathBuf> },
 }
 
 enum AppEvent {
     ConfigChanged,
+    Dialog(DialogResult),
+    /// The desktop is dark or light, or no longer says.
+    #[cfg(target_os = "linux")]
+    SystemDark(Option<bool>),
     IpcOpen(IpcOpenRequest, Option<Arc<dyn Send + Sync>>),
     Async(AsyncEvent),
 }
@@ -148,7 +163,7 @@ enum DragMode {
 }
 
 /// Modifier keys held during a key press (`ctrl` is the primary command modifier:
-/// Cmd on macOS, Ctrl or Super elsewhere).
+/// Ctrl or Super).
 #[derive(Clone, Copy)]
 struct KeyMods {
     ctrl: bool,
@@ -167,6 +182,14 @@ struct Click {
 
 struct EditorApp {
     state: EditorState,
+    proxy: EventLoopProxy<AppEvent>,
+    /// A native file dialog is open. It belongs to the window, which takes no input meanwhile.
+    dialog_open: bool,
+    /// The desktop is being asked for its light or dark setting.
+    follows_desktop: bool,
+    /// Size to remember, and what was last written of it.
+    window_state: WindowState,
+    saved_window_state: WindowState,
     window: Option<Rc<Window>>,
     surface: Option<Surface<Rc<Window>, Rc<Window>>>,
     text_engine: TextEngine,
@@ -249,12 +272,13 @@ impl EditorApp {
         });
 
         // Watch config directory for live JSON hot-reload
+        let watcher_proxy = proxy.clone();
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, _>| {
             if let Ok(ev) = res {
                 let s_path = user_settings_path();
                 let k_path = user_keymap_path();
                 if ev.paths.iter().any(|p| p == &s_path || p == &k_path) {
-                    let _ = proxy.send_event(AppEvent::ConfigChanged);
+                    let _ = watcher_proxy.send_event(AppEvent::ConfigChanged);
                 }
             }
         })
@@ -263,8 +287,14 @@ impl EditorApp {
             let _ = w.watch(&config_dir(), RecursiveMode::NonRecursive);
         }
 
-        Self {
+        let window_state = WindowState::load();
+        let mut app = Self {
             state,
+            proxy,
+            dialog_open: false,
+            follows_desktop: false,
+            window_state,
+            saved_window_state: window_state,
             window: None,
             surface: None,
             text_engine: TextEngine::new(),
@@ -298,6 +328,48 @@ impl EditorApp {
             exit_when_waited_closed,
             _ipc_guard: ipc_guard,
             _watcher: watcher,
+        };
+        app.follow_desktop_theme();
+        app
+    }
+
+    /// With the "Auto" theme, start asking the desktop whether it is dark.
+    fn follow_desktop_theme(&mut self) {
+        if self.follows_desktop || !self.state.follows_system_theme() {
+            return;
+        }
+        self.follows_desktop = true;
+        #[cfg(target_os = "linux")]
+        {
+            let proxy = self.proxy.clone();
+            let dark = system_theme::follow(move |dark| {
+                let _ = proxy.send_event(AppEvent::SystemDark(dark));
+            });
+            self.state.set_system_dark(dark);
+        }
+    }
+
+    /// Remember the window's size when it changed since the last call.
+    fn remember_window_state(&mut self) {
+        let Some(ref win) = self.window else {
+            return;
+        };
+        if win.is_minimized() == Some(true) {
+            return;
+        }
+        self.window_state.maximized = win.is_maximized();
+        if !self.window_state.maximized {
+            let size = win.inner_size().to_logical::<f64>(win.scale_factor());
+            if size.width > 0.0 && size.height > 0.0 {
+                self.window_state.width = size.width;
+                self.window_state.height = size.height;
+            }
+        }
+        if self.window_state != self.saved_window_state {
+            self.saved_window_state = self.window_state;
+            if let Err(e) = self.window_state.save() {
+                eprintln!("subnotepad: could not remember the window size: {e}");
+            }
         }
     }
 
@@ -321,8 +393,25 @@ impl EditorApp {
                 self.state.set_status(e);
                 self.request_redraw();
             }
-            _ => event_loop.exit(),
+            _ => {
+                self.remember_window_state();
+                event_loop.exit();
+            }
         }
+    }
+
+    /// The remembered size, but not bigger than the biggest screen there is now.
+    fn initial_size(&self, event_loop: &ActiveEventLoop) -> LogicalSize<f64> {
+        let screens = event_loop.available_monitors().map(|m| {
+            let size = m.size().to_logical::<f64>(m.scale_factor());
+            (size.width, size.height)
+        });
+        let (w, h) = screens.fold((0.0, 0.0), |a: (f64, f64), b| (a.0.max(b.0), a.1.max(b.1)));
+        let limit = |size: f64, screen: f64| if screen > 0.0 { size.min(screen) } else { size };
+        LogicalSize::new(
+            limit(self.window_state.width, w),
+            limit(self.window_state.height, h),
+        )
     }
 
     fn reset_caret_blink(&mut self) {
@@ -353,16 +442,51 @@ impl EditorApp {
         }
     }
 
+    /// Run a native file dialog without blocking the window, so that it keeps drawing and backing up
+    /// unsaved text. The result arrives as `AppEvent::Dialog`.
+    fn start_dialog(&mut self, show: impl FnOnce() -> DialogResult + Send + 'static) {
+        self.dialog_open = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            // Always answer, or the window would never take input again
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(show))
+                .unwrap_or(DialogResult::Open(Vec::new()));
+            let _ = proxy.send_event(AppEvent::Dialog(result));
+        });
+    }
+
+    fn finish_dialog(&mut self, result: DialogResult, event_loop: &ActiveEventLoop) {
+        self.dialog_open = false;
+        match result {
+            DialogResult::Open(files) => {
+                self.state.cancel_pending_save_as();
+                for f in files {
+                    self.state.open_file(f);
+                }
+            }
+            DialogResult::SaveAs {
+                doc_id,
+                path: Some(path),
+            } => {
+                let req = self.state.finish_save_as_for(doc_id, path);
+                self.handle_ui_request(req, event_loop);
+            }
+            DialogResult::SaveAs { path: None, .. } => self.state.cancel_pending_save_as(),
+        }
+        self.update_title();
+        self.check_auto_exit_after_wait(event_loop);
+        self.request_redraw();
+    }
+
     fn handle_ui_request(&mut self, req: UiRequest, event_loop: &ActiveEventLoop) {
         match req {
             UiRequest::None => {}
+            UiRequest::OpenFileDialog | UiRequest::SaveAsDialog if self.dialog_open => {}
             UiRequest::OpenFileDialog => {
-                if let Some(files) = self.file_dialog().pick_files() {
-                    for f in files {
-                        self.state.open_file(f);
-                    }
-                    self.update_title();
-                }
+                let dialog = self.file_dialog();
+                self.start_dialog(move || {
+                    DialogResult::Open(dialog.pick_files().unwrap_or_default())
+                });
             }
             UiRequest::SaveAsDialog => {
                 let mut dlg = self.file_dialog();
@@ -374,15 +498,11 @@ impl EditorApp {
                         dlg = dlg.set_file_name(name);
                     }
                 }
-                if let Some(path) = dlg.save_file() {
-                    let next_req = self.state.finish_save_as(path);
-                    self.update_title();
-                    if next_req != UiRequest::None {
-                        self.handle_ui_request(next_req, event_loop);
-                    }
-                } else {
-                    self.state.cancel_pending_save_as();
-                }
+                let doc_id = self.state.active_doc().id;
+                self.start_dialog(move || DialogResult::SaveAs {
+                    doc_id,
+                    path: dlg.save_file(),
+                });
             }
             UiRequest::CopyToClipboard(text) => {
                 self.copy_to_clipboard(text);
@@ -500,34 +620,18 @@ impl EditorApp {
         self.request_redraw();
     }
 
-    fn handle_key(
-        &mut self,
-        logical_key: &Key,
-        plain_key: &Key,
-        text: Option<&str>,
-        event_loop: &ActiveEventLoop,
-    ) {
+    fn handle_key(&mut self, logical_key: &Key, text: Option<&str>, event_loop: &ActiveEventLoop) {
         self.reset_caret_blink();
         let mods = KeyMods {
-            ctrl: platform::is_primary_modifier_for_key(self.modifiers, logical_key),
+            ctrl: platform::is_primary_modifier(self.modifiers),
             shift: self.modifiers.shift_key(),
             alt: self.modifiers.alt_key(),
         };
         // Only text that a key press really types reaches the buffer and inputs
         let text = platform::typed_text(self.modifiers, text);
-        let option_text = platform::option_types_text(self.modifiers, logical_key, text);
-        if option_text {
-            self.state.pending_chord = None;
-        }
-        // On macOS Option changes the character a key types; shortcuts match the plain key
-        let stroke_key = if platform::MACOS && mods.alt {
-            plain_key
-        } else {
-            logical_key
-        };
 
         if self.menu_state.has_any_popup()
-            && self.handle_menu_key(logical_key, stroke_key, text, mods, event_loop)
+            && self.handle_menu_key(logical_key, text, mods, event_loop)
         {
             // Handled
         } else if self.state.confirm_close.is_some() {
@@ -535,12 +639,12 @@ impl EditorApp {
         } else if self.state.palette.visible {
             self.handle_palette_key(logical_key, text, mods, event_loop);
         } else if self.handle_escape_key(logical_key, mods)
-            || (!option_text && self.handle_keymap_key(stroke_key, mods, event_loop))
+            || self.handle_keymap_key(logical_key, mods, event_loop)
             || self.handle_open_menu_key(logical_key, mods)
         {
             // Handled
         } else if self.is_find_focused() {
-            self.handle_find_key(logical_key, stroke_key, text, mods, event_loop);
+            self.handle_find_key(logical_key, text, mods, event_loop);
         } else {
             self.handle_editor_key(logical_key, text, mods, event_loop);
         }
@@ -552,7 +656,6 @@ impl EditorApp {
     fn handle_menu_key(
         &mut self,
         logical_key: &Key,
-        stroke_key: &Key,
         text: Option<&str>,
         mods: KeyMods,
         event_loop: &ActiveEventLoop,
@@ -594,7 +697,7 @@ impl EditorApp {
             return true;
         }
         let is_shortcut = text.is_none()
-            && key_to_stroke(stroke_key, ctrl, alt, shift).is_some_and(|ks| {
+            && key_to_stroke(logical_key, ctrl, alt, shift).is_some_and(|ks| {
                 self.state.keymap.lookup_single(&ks).is_some()
                     || self.state.keymap.is_chord_prefix(&ks)
             });
@@ -858,15 +961,14 @@ impl EditorApp {
     fn handle_find_key(
         &mut self,
         logical_key: &Key,
-        stroke_key: &Key,
         text: Option<&str>,
         mods: KeyMods,
         event_loop: &ActiveEventLoop,
     ) {
         let KeyMods { ctrl, shift, alt } = mods;
-        // Alt+R/C/W toggle options; with Cmd on macOS, where Option+letter types text
-        if alt && !shift && ctrl == platform::MACOS {
-            if let Some(id) = find_toggle_for_key(stroke_key) {
+        // Alt+R/C/W toggle options
+        if alt && !shift && !ctrl {
+            if let Some(id) = find_toggle_for_key(logical_key) {
                 self.toggle_find_option(id);
                 self.request_redraw();
                 return;
@@ -986,44 +1088,28 @@ impl EditorApp {
                 }
             }
             Key::Named(NamedKey::ArrowLeft) => {
-                if platform::MACOS {
-                    if ctrl {
-                        self.state.move_cursors(CursorMove::LineStart, shift, false);
-                    } else {
-                        self.state.move_cursors(CursorMove::Left, shift, alt);
-                    }
-                } else if alt && shift {
+                if alt && shift {
                     self.extend_column_cursor(0, -1);
                 } else {
                     self.state.move_cursors(CursorMove::Left, shift, ctrl);
                 }
             }
             Key::Named(NamedKey::ArrowRight) => {
-                if platform::MACOS {
-                    if ctrl {
-                        self.state.move_cursors(CursorMove::End, shift, false);
-                    } else {
-                        self.state.move_cursors(CursorMove::Right, shift, alt);
-                    }
-                } else if alt && shift {
+                if alt && shift {
                     self.extend_column_cursor(0, 1);
                 } else {
                     self.state.move_cursors(CursorMove::Right, shift, ctrl);
                 }
             }
             Key::Named(NamedKey::ArrowUp) => {
-                if platform::MACOS && ctrl {
-                    self.state.move_cursors(CursorMove::DocStart, shift, false);
-                } else if !platform::MACOS && alt && shift {
+                if alt && shift {
                     self.extend_column_cursor(-1, 0);
                 } else {
                     self.state.move_cursors(CursorMove::Up, shift, false);
                 }
             }
             Key::Named(NamedKey::ArrowDown) => {
-                if platform::MACOS && ctrl {
-                    self.state.move_cursors(CursorMove::DocEnd, shift, false);
-                } else if !platform::MACOS && alt && shift {
+                if alt && shift {
                     self.extend_column_cursor(1, 0);
                 } else {
                     self.state.move_cursors(CursorMove::Down, shift, false);
@@ -1054,21 +1140,11 @@ impl EditorApp {
                     .move_cursors(CursorMove::PageDown(page_lines), shift, false);
             }
             Key::Named(NamedKey::Backspace) => {
-                if platform::MACOS && ctrl {
-                    self.state.active_doc_mut().backspace_to_line_start();
-                } else {
-                    let by_word = if platform::MACOS { alt } else { ctrl };
-                    self.state.active_doc_mut().backspace(by_word);
-                }
+                self.state.active_doc_mut().backspace(ctrl);
                 self.state.find.invalidate();
             }
             Key::Named(NamedKey::Delete) => {
-                if platform::MACOS && ctrl {
-                    self.state.active_doc_mut().delete_to_line_end();
-                } else {
-                    let by_word = if platform::MACOS { alt } else { ctrl };
-                    self.state.active_doc_mut().delete_forward(by_word);
-                }
+                self.state.active_doc_mut().delete_forward(ctrl);
                 self.state.find.invalidate();
             }
             Key::Named(NamedKey::Enter) => {
@@ -1647,7 +1723,7 @@ impl EditorApp {
     }
 
     fn handle_mouse_move(&mut self, x: f32, y: f32) {
-        self.mouse_pos = (x, y);
+        let before = std::mem::replace(&mut self.mouse_pos, (x, y));
 
         // Update mouse cursor shape
         if let Some(ref win) = self.window {
@@ -1740,10 +1816,15 @@ impl EditorApp {
 
         match self.drag {
             DragMode::None => {
-                if self.layout.menu_bar.contains(x, y)
-                    || self.layout.tab_bar.contains(x, y)
-                    || self.layout.status_bar.contains(x, y)
-                {
+                // Also when the mouse has just left, to take the highlight away
+                let highlights = |(x, y): (f32, f32)| {
+                    self.layout.menu_bar.contains(x, y)
+                        || self.layout.tab_bar.contains(x, y)
+                        || self.layout.status_bar.contains(x, y)
+                        || (self.state.find.visible && self.layout.find_panel.contains(x, y))
+                        || (self.state.palette.visible && self.layout.palette_box.contains(x, y))
+                };
+                if highlights(before) || highlights((x, y)) {
                     self.request_redraw();
                 }
             }
@@ -2053,7 +2134,8 @@ impl ApplicationHandler<AppEvent> for EditorApp {
         let attrs = Window::default_attributes()
             .with_title(APP_TITLE)
             .with_window_icon(app_icon())
-            .with_inner_size(LogicalSize::new(1180.0, 760.0));
+            .with_inner_size(self.initial_size(event_loop))
+            .with_maximized(self.window_state.maximized);
         let attrs = with_app_id(attrs);
         let window = Rc::new(event_loop.create_window(attrs).expect("create window"));
         let context = Context::new(window.clone()).expect("create softbuffer context");
@@ -2070,6 +2152,12 @@ impl ApplicationHandler<AppEvent> for EditorApp {
         match event {
             AppEvent::ConfigChanged => {
                 self.state.config_files_changed();
+                self.request_redraw();
+            }
+            AppEvent::Dialog(result) => self.finish_dialog(result, event_loop),
+            #[cfg(target_os = "linux")]
+            AppEvent::SystemDark(dark) => {
+                self.state.set_system_dark(dark);
                 self.request_redraw();
             }
             AppEvent::Async(ev) => {
@@ -2099,6 +2187,8 @@ impl ApplicationHandler<AppEvent> for EditorApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // The theme may have been set to "Auto" since, from a menu or in settings.json
+        self.follow_desktop_theme();
         let now = Instant::now();
         let blink_interval = Duration::from_millis(550);
         let ext_check_interval = Duration::from_secs(2);
@@ -2117,6 +2207,7 @@ impl ApplicationHandler<AppEvent> for EditorApp {
             self.last_ext_check = now;
             let status_before = self.state.status_message.clone();
             self.state.autosave_session();
+            self.remember_window_state();
             if self.state.status_message != status_before {
                 self.request_redraw();
             }
@@ -2141,6 +2232,18 @@ impl ApplicationHandler<AppEvent> for EditorApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        let is_input = match event {
+            WindowEvent::CloseRequested
+            | WindowEvent::KeyboardInput { .. }
+            | WindowEvent::Ime(_)
+            | WindowEvent::MouseWheel { .. } => true,
+            // A button released over the dialog must still end a drag
+            WindowEvent::MouseInput { state, .. } => state == ElementState::Pressed,
+            _ => false,
+        };
+        if self.dialog_open && is_input {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => {
                 let req = self.state.request_quit();
@@ -2164,6 +2267,9 @@ impl ApplicationHandler<AppEvent> for EditorApp {
             WindowEvent::CursorMoved { position, .. } => {
                 self.handle_mouse_move(position.x as f32, position.y as f32);
             }
+            WindowEvent::CursorLeft { .. } if matches!(self.drag, DragMode::None) => {
+                self.handle_mouse_move(-1.0, -1.0); // nothing stays highlighted
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 if state == ElementState::Pressed {
                     self.handle_mouse_press(button, event_loop);
@@ -2182,21 +2288,7 @@ impl ApplicationHandler<AppEvent> for EditorApp {
                 // Ignore synthetic X11 FocusIn key-down events (e.g. the Enter key still held
                 // down in the terminal when our window maps in ~86ms!)
                 if !is_synthetic && event.state == ElementState::Pressed {
-                    // The key as if no modifier were held: on macOS Option changes the character
-                    // (Option+Z types `Ω`), but Cmd+Option+Z must still match `ctrl+alt+z`.
-                    #[cfg(target_os = "macos")]
-                    let plain_key = {
-                        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-                        event.key_without_modifiers()
-                    };
-                    #[cfg(not(target_os = "macos"))]
-                    let plain_key = event.logical_key.clone();
-                    self.handle_key(
-                        &event.logical_key,
-                        &plain_key,
-                        event.text.as_deref(),
-                        event_loop,
-                    );
+                    self.handle_key(&event.logical_key, event.text.as_deref(), event_loop);
                 }
             }
             WindowEvent::Ime(ime) => self.handle_ime(ime, event_loop),
@@ -2321,51 +2413,32 @@ fn format_window_title(doc: &Document) -> String {
 }
 
 fn main() {
-    // Old macOS versions pass a `-psn_<serial>` process id to apps started by Finder
-    // (only there: elsewhere such an argument may be a real file name)
-    #[cfg(target_os = "macos")]
-    let args = CliArgs::parse_from(
-        std::env::args_os().filter(|a| !a.to_string_lossy().starts_with("-psn_")),
-    );
-    #[cfg(not(target_os = "macos"))]
     let args = CliArgs::parse();
 
-    let mut read_stdin = false;
     let mut parsed_files = Vec::new();
+    let mut stdin_bytes = None;
     for arg in &args.files {
-        if arg == "-" {
-            read_stdin = true;
+        let piped = if arg.as_bytes() == b"-" {
+            let mut buf = Vec::new();
+            Some(std::io::stdin().read_to_end(&mut buf).map(|_| buf))
         } else {
-            parsed_files.push(parse_file_arg(arg));
+            read_process_substitution(Path::new(arg))
+        };
+        match piped {
+            None => parsed_files.push(parse_file_arg(arg)),
+            Some(Err(e)) => eprintln!("subnotepad: could not read {}: {e}", arg.display()),
+            Some(Ok(_)) if stdin_bytes.is_some() => {
+                eprintln!("subnotepad: only one piped input can be opened at a time");
+            }
+            Some(Ok(bytes)) => stdin_bytes = Some(bytes),
         }
     }
-
-    let stdin_bytes = if read_stdin {
-        let mut buf = Vec::new();
-        let _ = std::io::stdin().read_to_end(&mut buf);
-        Some(buf)
-    } else {
-        None
-    };
 
     let ipc_req = IpcOpenRequest {
         files: parsed_files,
         stdin_bytes,
         wait: args.wait,
     };
-
-    // Finder / the Dock started a second copy while a window is open: its documents arrive as
-    // an AppKit event, not in argv, so wait for them and pass them on instead of exiting now
-    #[cfg(target_os = "macos")]
-    if !args.new_window
-        && ipc_req.files.is_empty()
-        && ipc_req.stdin_bytes.is_none()
-        && macos_open::launched_by_launch_services()
-        && ipc::running_instance_alive()
-    {
-        macos_open::relay_to_running_instance();
-        return;
-    }
 
     // By default, forward files / stdin pipe to an already-running subnotepad window
     let primary_lock = if args.new_window {
@@ -2385,16 +2458,6 @@ fn main() {
         .build()
         .expect("create event loop");
     let proxy = event_loop.create_proxy();
-
-    // Documents opened from Finder / the Dock (also the ones this launch was started for)
-    #[cfg(target_os = "macos")]
-    {
-        let open_proxy = proxy.clone();
-        macos_open::install(move |paths| {
-            let req = macos_open::open_request(paths);
-            let _ = open_proxy.send_event(AppEvent::IpcOpen(req, None));
-        });
-    }
 
     let mut app = EditorApp::new(ipc_req, primary_lock, proxy);
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2425,6 +2488,27 @@ fn main() {
 mod tests {
     use super::*;
     use editor_core::Settings;
+
+    #[test]
+    fn file_arguments_may_name_a_line_and_column() {
+        let parse = |raw: &[u8]| parse_file_arg(OsStr::from_bytes(raw));
+        let path = |raw: &[u8]| PathBuf::from(OsStr::from_bytes(raw));
+        assert_eq!(parse(b"/no/a.txt"), (path(b"/no/a.txt"), None, None));
+        assert_eq!(parse(b"/no/a.txt:7"), (path(b"/no/a.txt"), Some(7), None));
+        assert_eq!(
+            parse(b"/no/a.txt:7:3"),
+            (path(b"/no/a.txt"), Some(7), Some(3))
+        );
+        assert_eq!(parse(b"/no/a:b"), (path(b"/no/a:b"), None, None));
+        assert_eq!(parse(b"/no/a:b:7"), (path(b"/no/a:b"), Some(7), None));
+        // Not valid UTF-8
+        assert_eq!(
+            parse(b"/no/za\xbf.txt:7"),
+            (path(b"/no/za\xbf.txt"), Some(7), None)
+        );
+        let args = CliArgs::try_parse_from([OsStr::new("x"), OsStr::from_bytes(b"za\xbf.txt")]);
+        assert_eq!(args.unwrap().files, [OsStr::from_bytes(b"za\xbf.txt")]);
+    }
 
     #[test]
     fn find_option_letters_match_either_case() {

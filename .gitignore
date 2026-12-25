@@ -2,10 +2,6 @@
 /target/
 **/*.rs.bk
 
-# Local packaging intermediates (macOS app bundle / iconset)
-/dist/
-/build/
-
 # Local / portable runtime state & sockets
 .subnotepad/
 *.sock

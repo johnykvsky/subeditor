@@ -270,7 +270,7 @@ pub fn build_menus(state: &EditorState) -> Vec<TopMenu> {
     let cur_enc = doc.encoding;
     let cur_eol = doc.line_ending;
     let cur_syn = &doc.syntax_name;
-    let cur_theme = &state.theme.name;
+    let cur_theme = state.theme_choice();
 
     let mut reopen_enc_items: Vec<MenuEntry> = QUICK_ENCODINGS
         .iter()
@@ -343,7 +343,7 @@ pub fn build_menus(state: &EditorState) -> Vec<TopMenu> {
         },
     ];
 
-    let theme_items: Vec<MenuEntry> = UiTheme::builtin_names()
+    let theme_items: Vec<MenuEntry> = UiTheme::choices()
         .iter()
         .map(|&name| MenuEntry::Action {
             label: name.to_string(),

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use editor_core::config::{config_dir, create_private_file};
 use editor_core::IpcOpenRequest;
 
-/// Unix domain socket paths must fit within `sun_path` (104 bytes on macOS, 108 on Linux).
+/// Unix domain socket paths must fit within `sun_path` (108 bytes).
 /// Keep a safety margin for the terminating NUL.
 const MAX_SOCKET_PATH_LEN: usize = 96;
 
@@ -28,8 +28,7 @@ pub fn instance_socket_path() -> PathBuf {
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "user".into());
-    // macOS temp dirs live under /var/folders/<...>/T, which can be long enough to overflow
-    // sun_path; /tmp is always short and shared.
+    // `$TMPDIR` can be long enough to overflow sun_path; /tmp is always short and shared.
     let fallback = std::env::temp_dir().join(format!("subnotepad-{user}.sock"));
     if socket_path_fits(&fallback) {
         fallback
@@ -48,13 +47,6 @@ impl Drop for WaitStreamOnDrop {
         let _ = self.0.flush();
         let _ = self.0.shutdown(Shutdown::Both);
     }
-}
-
-/// Whether a primary instance is listening. The probe connection sends nothing, which the
-/// server reads as an empty request line and ignores.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn running_instance_alive() -> bool {
-    UnixStream::connect(instance_socket_path()).is_ok()
 }
 
 /// Outcome of handing a request to a running instance.

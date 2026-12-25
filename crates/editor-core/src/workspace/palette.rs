@@ -101,8 +101,8 @@ impl EditorState {
                 }
             }
             PaletteMode::Theme => {
-                let cur = self.theme.name.clone();
-                for &name in UiTheme::builtin_names() {
+                let cur = self.theme_choice().to_string();
+                for &name in UiTheme::choices() {
                     raw.push((
                         name.to_string(),
                         if name == cur {

@@ -24,7 +24,7 @@ This document outlines how **subnotepad** differs from **Sublime Text 4** in phi
 | **Tab Pinning** | **Built-in** (pinned left, protected from `Ctrl+W`, session-persisted) | Not built-in |
 | **Projects & Sidebar** | **Intentionally omitted** | Folder tree sidebar, `.sublime-project`, `Goto Anything` (`Ctrl+P`) |
 | **Plugins & Scripting** | **Intentionally omitted** | Python API + Package Control ecosystem (LSP, Git, linters, etc.) |
-| **Platforms** | Linux (Wayland & X11 native), macOS | Linux, macOS, Windows |
+| **Platforms** | Linux (Wayland & X11 native) | Linux, macOS, Windows |
 
 ---
 

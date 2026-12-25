@@ -567,13 +567,6 @@ fn pin_generic_families(db: &mut cosmic_text::fontdb::Database) {
     }
 }
 
-#[cfg(target_os = "macos")]
-const MONOSPACE_FONTS: &[&str] = &["Menlo", "SF Mono", "Monaco", "Courier New"];
-#[cfg(target_os = "macos")]
-const SANS_SERIF_FONTS: &[&str] = &["Helvetica Neue", "Helvetica", "Arial"];
-#[cfg(target_os = "macos")]
-const SERIF_FONTS: &[&str] = &["Times New Roman", "Times", "Georgia"];
-
 #[cfg(target_os = "windows")]
 const MONOSPACE_FONTS: &[&str] = &["Cascadia Mono", "Consolas", "Courier New"];
 #[cfg(target_os = "windows")]
@@ -581,7 +574,7 @@ const SANS_SERIF_FONTS: &[&str] = &["Segoe UI", "Arial"];
 #[cfg(target_os = "windows")]
 const SERIF_FONTS: &[&str] = &["Times New Roman", "Georgia"];
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(target_os = "windows"))]
 const MONOSPACE_FONTS: &[&str] = &[
     "DejaVu Sans Mono",
     "Noto Sans Mono",
@@ -589,7 +582,7 @@ const MONOSPACE_FONTS: &[&str] = &[
     "Ubuntu Mono",
     "Fira Mono",
 ];
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(target_os = "windows"))]
 const SANS_SERIF_FONTS: &[&str] = &[
     "DejaVu Sans",
     "Noto Sans",
@@ -598,12 +591,12 @@ const SANS_SERIF_FONTS: &[&str] = &[
     "Open Sans",
     "Liberation Sans",
 ];
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(target_os = "windows"))]
 const SERIF_FONTS: &[&str] = &["DejaVu Serif", "Noto Serif", "Liberation Serif"];
 
 /// The desktop's font for a generic family, as fontconfig resolves it (honoring the user's
 /// fonts.conf). `None` where fontconfig isn't available.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(target_os = "windows"))]
 fn system_font_for(generic: &str) -> Option<String> {
     let out = std::process::Command::new("fc-match")
         .args(["-f", "%{family[0]}", generic])
@@ -614,7 +607,7 @@ fn system_font_for(generic: &str) -> Option<String> {
     (out.status.success() && !family.is_empty()).then_some(family)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn system_font_for(_generic: &str) -> Option<String> {
     None
 }
