@@ -82,16 +82,20 @@ Measured head-to-head on Linux (`X11`, isolated clean config for both editors, n
 ### Build & Run
 ```bash
 # Build optimized release binary (target/release/subnotepad)
-make release
+make build
 
-# Run release binary
-make run-release ARGS="README.md:1"
+# Build and run it
+make run FILE=README.md
+make run ARGS="README.md:1"     # at a line
 
 # Run full unit, integration, IPC, and headless render test suite
 make test
 
-# Check formatting and lints, like CI
+# Check formatting and lints
 make lint
+
+# Both, like CI: do this before a push
+make check
 ```
 
 ### Install Locally
@@ -100,7 +104,11 @@ make lint
 ```bash
 make install
 ```
-*(Override `PREFIX=/usr/local` for a system-wide install, or run `make uninstall` to remove.)*
+For all users:
+```bash
+make build && sudo make install PREFIX=/usr/local
+```
+`make uninstall` removes it again (with the same `PREFIX`).
 
 ---
 

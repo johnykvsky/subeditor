@@ -23,10 +23,6 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
 
-      # Runs first because it fails fast and needs no build
-      - name: Check formatting
-        run: cargo fmt --all --check
-
       # The render tests need at least one monospace font, the theme test a D-Bus of its own
       - name: Install fonts and D-Bus
         run: |
@@ -35,11 +31,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+      # The same commands as `make check` on your computer.
+      - name: Formatting and clippy
+        run: make lint
 
       - name: Test
-        run: cargo test --locked
+        run: make test
 
   msrv:
     name: Oldest supported Rust

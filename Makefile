@@ -1,97 +1,94 @@
-CARGO ?= cargo
-BIN := subnotepad
+# Installs for the current user by default. For everyone:
+#   make build && sudo make install PREFIX=/usr/local
+CARGO  ?= cargo
 PREFIX ?= $(HOME)/.local
-BINDIR := $(PREFIX)/bin
-DESKTOPDIR ?= $(HOME)/.local/share/applications
-ICONDIR ?= $(HOME)/.local/share/icons/hicolor
+BIN    := target/release/subnotepad
+FILE   ?=
+ARGS   ?=
+BINDIR  := $(DESTDIR)$(PREFIX)/bin
+APPDIR  := $(DESTDIR)$(PREFIX)/share/applications
+HICOLOR := $(DESTDIR)$(PREFIX)/share/icons/hicolor
 ICON_SIZES := 16 24 32 48 64 128 256 512
 ICON_SVG := assets/icons/hicolor/scalable/apps/subnotepad.svg
-ARGS ?=
 
-.PHONY: all build release run run-release test check fmt clippy lint install install-desktop uninstall uninstall-desktop icons clean help
+# Under sudo, HOME is root's: the default PREFIX would install into /root/.local.
+define not_root_home
+	@if [ "$$(id -u)" = 0 ] && [ "$(origin PREFIX)" = file ]; then \
+		echo "as root, give PREFIX: sudo make $@ PREFIX=/usr/local (or run make $@ without sudo)"; exit 1; fi
+endef
 
-all: build
+# Builds first, but never as root: that would leave root-owned files in target/.
+define build_unless_root
+	@if [ "$$(id -u)" != 0 ]; then $(MAKE) --no-print-directory build; \
+	elif [ ! -x $(BIN) ]; then echo "$(BIN) not found: run 'make build' first, without sudo"; exit 1; fi
+endef
 
-help:
-	@echo "subnotepad Makefile targets:"
-	@echo "  make build            - Build debug binary (default)"
-	@echo "  make release          - Build optimized release binary"
-	@echo "  make run              - Run debug binary (use ARGS='file.txt')"
-	@echo "  make run-release      - Run release binary (use ARGS='file.txt')"
-	@echo "  make test             - Run all unit, integration, and render tests"
-	@echo "  make check            - Fast compilation check without linking"
-	@echo "  make fmt              - Format code with rustfmt"
-	@echo "  make clippy           - Run Clippy linter"
-	@echo "  make lint             - Check formatting and lints, like CI"
-	@echo "  make install          - Install release binary + Linux .desktop entry"
-	@echo "  make install-desktop  - Install Linux .desktop launcher + icons"
-	@echo "  make icons            - Regenerate PNG icons from the SVG (needs rsvg-convert, magick)"
-	@echo "  make uninstall        - Remove installed binary and .desktop entry"
-	@echo "  make uninstall-desktop - Remove Linux .desktop launcher + icons"
-	@echo "  make clean            - Remove build artifacts (cargo clean)"
+# Tells the desktop about the change. Skipped for staged installs. An icon cache
+# is only updated if there is one: a new one would hide icons added later.
+define refresh
+	@if [ -z "$(DESTDIR)" ]; then \
+		update-desktop-database -q "$(APPDIR)" 2>/dev/null; \
+		if [ -f "$(HICOLOR)/icon-theme.cache" ]; then gtk-update-icon-cache -qtf "$(HICOLOR)"; fi; \
+		touch "$(HICOLOR)" 2>/dev/null; \
+	fi; true
+endef
 
-build:
+.DEFAULT_GOAL := help
+.PHONY: help build release debug run run-debug test lint fmt check install uninstall icons clean
+
+help: ## Show this list
+	@awk -F ':.*## ' '/^[a-z-]+:.*## / {printf "  make %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+build: ## Build the optimised app (target/release/subnotepad)
+	$(CARGO) build --release --locked
+
+release: build
+
+debug: ## Build a debug version
 	$(CARGO) build
 
-release:
-	$(CARGO) build --release
+run: ## Build and start (make run FILE=notes.txt, or ARGS="README.md:1")
+	$(CARGO) run --release -- $(if $(FILE),"$(FILE)") $(ARGS)
 
-run:
-	$(CARGO) run -- $(ARGS)
+run-debug: ## Build and start a debug version
+	$(CARGO) run -- $(if $(FILE),"$(FILE)") $(ARGS)
 
-run-release:
-	$(CARGO) run --release -- $(ARGS)
+test: ## Run all tests
+	$(CARGO) test --locked
 
-test:
-	$(CARGO) test
-
-check:
-	$(CARGO) check --all-targets
-
-fmt:
-	$(CARGO) fmt --all
-
-clippy:
-	$(CARGO) clippy --all-targets -- -D warnings
-
-lint:
+lint: ## Check formatting and common mistakes
 	$(CARGO) fmt --all --check
 	$(CARGO) clippy --all-targets --locked -- -D warnings
 
-install: release install-desktop
-	install -d "$(BINDIR)"
-	install -m 755 "target/release/$(BIN)" "$(BINDIR)/$(BIN)"
-	@echo "Installed $(BINDIR)/$(BIN)"
+fmt: ## Format the code
+	$(CARGO) fmt --all
 
-install-desktop:
-	install -d "$(DESKTOPDIR)"
-	sed "s|^Exec=subnotepad %F|Exec=$(BINDIR)/$(BIN) %F|" assets/subnotepad.desktop > "$(DESKTOPDIR)/subnotepad.desktop"
-	chmod 644 "$(DESKTOPDIR)/subnotepad.desktop"
-	for d in assets/icons/hicolor/*/apps; do \
-		size=$$(basename $$(dirname $$d)); \
-		install -d "$(ICONDIR)/$$size/apps"; \
-		install -m 644 $$d/subnotepad.* "$(ICONDIR)/$$size/apps/"; \
+check: lint test ## What CI runs: do this before a push
+
+install: ## Build and install the app, menu entry and icons
+	$(not_root_home)
+	$(build_unless_root)
+	install -Dm755 $(BIN) "$(BINDIR)/subnotepad"
+	install -Dm644 assets/subnotepad.desktop "$(APPDIR)/subnotepad.desktop"
+	sed -i 's|^Exec=subnotepad|Exec=$(PREFIX)/bin/subnotepad|' "$(APPDIR)/subnotepad.desktop"
+	for s in $(ICON_SIZES); do \
+		install -Dm644 "assets/icons/hicolor/$${s}x$${s}/apps/subnotepad.png" "$(HICOLOR)/$${s}x$${s}/apps/subnotepad.png" || exit 1; \
 	done
-	-gtk-update-icon-cache -q -t "$(ICONDIR)" 2>/dev/null || true
-	-update-desktop-database "$(DESKTOPDIR)" 2>/dev/null || true
-	@echo "Installed $(DESKTOPDIR)/subnotepad.desktop"
+	install -Dm644 $(ICON_SVG) "$(HICOLOR)/scalable/apps/subnotepad.svg"
+	$(refresh)
 
-uninstall: uninstall-desktop
-	rm -f "$(BINDIR)/$(BIN)"
-	@echo "Removed $(BINDIR)/$(BIN)"
+uninstall: ## Remove what install added
+	$(not_root_home)
+	rm -f "$(BINDIR)/subnotepad" "$(APPDIR)/subnotepad.desktop" \
+		"$(HICOLOR)"/*/apps/subnotepad.png "$(HICOLOR)/scalable/apps/subnotepad.svg"
+	$(refresh)
 
-uninstall-desktop:
-	rm -f "$(DESKTOPDIR)/subnotepad.desktop"
-	rm -f "$(ICONDIR)"/*/apps/subnotepad.png "$(ICONDIR)/scalable/apps/subnotepad.svg"
-	-update-desktop-database "$(DESKTOPDIR)" 2>/dev/null || true
-	@echo "Removed $(DESKTOPDIR)/subnotepad.desktop"
-
-icons:
+icons: ## Make the PNG icons again from the SVG (needs rsvg-convert, magick)
 	for s in $(ICON_SIZES); do \
 		install -d assets/icons/hicolor/$${s}x$${s}/apps; \
 		rsvg-convert -w $$s -h $$s $(ICON_SVG) -o assets/icons/hicolor/$${s}x$${s}/apps/subnotepad.png; \
 	done
 	magick assets/icons/hicolor/64x64/apps/subnotepad.png -depth 8 rgba:crates/editor-app/src/icon-64.rgba
 
-clean:
+clean: ## Delete build files (target/)
 	$(CARGO) clean
