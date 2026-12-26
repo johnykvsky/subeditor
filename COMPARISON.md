@@ -48,7 +48,7 @@ subnotepad separates a zero-GUI pure Rust engine (`crates/editor-core`, backed b
 
 - **No Embedded Scripting Runtime:** Sublime spawns separate `plugin_host_33` and `plugin_host_38` processes at startup. subnotepad runs in **1 OS process** with zero background VMs or garbage collectors.
 - **Event-Driven CPU Canvas:** subnotepad renders directly to an ARGB shared-memory framebuffer via `softbuffer` and `cosmic-text` (HarfBuzz font shaping), consuming **0% CPU at idle** and avoiding GPU context initialization overhead on cold launch.
-- **Zero-Dependency `O(N)` Syntax Scanner:** Instead of embedding multi-megabyte regex grammar dumps, subnotepad defaults to plain-text mode (`"syntax_highlighting": false`) and uses a built-in single-pass Rust tokenizer with 4-byte line-state checkpoints (`< 1 ms` and `~0.2 MB` overhead when enabled), tailored first-class for config & data formats (`INI / Config`, `*.sample`, `JSON` / `JSONC`, `YAML`, `TOML`, `Shell / Env`, `Markdown`, `XML / HTML`) and common languages.
+- **Zero-Dependency `O(N)` Syntax Scanner:** Instead of embedding multi-megabyte regex grammar dumps, subnotepad defaults to plain-text mode (`syntax_highlighting = false`) and uses a built-in single-pass Rust tokenizer with 4-byte line-state checkpoints (`< 1 ms` and `~0.2 MB` overhead when enabled), tailored first-class for config & data formats (`INI / Config`, `*.sample`, `JSON` / `JSONC`, `YAML`, `TOML`, `Shell / Env`, `Markdown`, `XML / HTML`) and common languages.
 - **Large-File Performance Guard:** Above a configurable threshold (`large_file_threshold_mb`, default `20 MB`), subnotepad automatically disables syntax highlighting, word wrap, and smart token highlighting, pairing with horizontal visible-column windowing so multi-megabyte single-line files remain responsive (**~61 ms** for a 5 MB 1-line JSON file vs. **~770 ms** in Sublime Text).
 
 *(See [README.md](README.md#benchmarks-vs-sublime-text-4) for full head-to-head benchmark tables.)*
@@ -68,7 +68,7 @@ By blending Notepad++ ergonomics into a fast editor interface, subnotepad includ
 3. **Zero-Width Whole-File Scrollbar Ticks**
    - Rather than sacrificing horizontal viewport width to a Minimap, subnotepad renders Find matches, Smart Highlights (other occurrences of the selected token), and cursor positions directly inside the scrollbar track at 0 px extra width.
 4. **Simpler, Flat Configuration**
-   - Everything is controlled by two human-readable JSONC files in `~/.config/subnotepad/` (`settings.json` and `keymap.json`) with live hot-reload on save — no `.sublime-package` zip overrides, nested `Packages/User/` hierarchies, or per-platform keymap filename splits.
+   - Everything is controlled by two human-readable TOML files in `~/.config/subnotepad/` (`settings.toml` and `keymap.toml`) with live hot-reload on save — no `.sublime-package` zip overrides, nested `Packages/User/` hierarchies, or per-platform keymap filename splits.
 
 ---
 

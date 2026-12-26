@@ -6,60 +6,63 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use json_comments::StripComments;
 use serde::{Deserialize, Serialize};
+use toml_edit::DocumentMut;
 
 use crate::encoding::{EncodingId, LineEnding};
 
-pub const DEFAULT_SETTINGS_JSON: &str = r#"{
-    // subnotepad Default Settings (JSON with comments supported!)
-    // Copy any key into your User settings.json to override.
-    // Saving settings.json reloads changes immediately.
+pub const DEFAULT_SETTINGS_TOML: &str = r#"# subnotepad Default Settings
+# Copy any key into your User settings.toml to override.
+# Saving settings.toml reloads changes immediately.
 
-    "font_family": "monospace",
-    "font_size": 14.0,
-    "line_height": 1.4,
+font_family = "monospace"
+font_size = 14.0
+line_height = 1.4
 
-    // "Auto" follows the light or dark setting of the desktop. Built-in themes:
-    // "Dark (Mariana)", "Dark (Monokai)", "Dark (Solarized)",
-    // "Light (Clean)", "Light (Solarized)"
-    "theme": "Dark (Mariana)",
+# "Auto" follows the light or dark setting of the desktop. Built-in themes:
+# "Dark (Mariana)", "Dark (Monokai)", "Dark (Solarized)",
+# "Light (Clean)", "Light (Solarized)"
+theme = "Dark (Mariana)"
 
-    // Syntax highlighting is OFF by default for maximum speed & clean viewing.
-    // Set to true to auto-highlight files on open, or pick a syntax per-tab via View -> Syntax.
-    "syntax_highlighting": false,
+# Syntax highlighting is OFF by default for maximum speed & clean viewing.
+# Set to true to auto-highlight files on open, or pick a syntax per-tab via View -> Syntax.
+syntax_highlighting = false
 
-    // Indentation
-    "tab_size": 4,
-    "insert_spaces": true,
-    "detect_indentation": true,
-    "auto_indent": true,
+# Indentation
+tab_size = 4
+insert_spaces = true
+detect_indentation = true
+auto_indent = true
 
-    // Display & Editing
-    "word_wrap": false,
-    "show_line_numbers": true,
-    "show_whitespace": false,
-    "highlight_current_line": true,
-    "highlight_matching_brackets": true,
-    "smart_highlighting": true,
-    "scroll_past_end": true,
+# Display & Editing
+word_wrap = false
+show_line_numbers = true
+show_whitespace = false
+highlight_current_line = true
+highlight_matching_brackets = true
+smart_highlighting = true
+scroll_past_end = true
 
-    // Saving & Encoding
-    "trim_trailing_white_space_on_save": false,
-    "default_encoding": "UTF-8",
-    "fallback_encoding": "Windows-1252",
-    "default_line_ending": "LF",
+# Saving & Encoding
+trim_trailing_white_space_on_save = false
+default_encoding = "UTF-8"
+fallback_encoding = "Windows-1252"
+default_line_ending = "LF"
 
-    // Performance & Session
-    "large_file_threshold_mb": 20,
-    "hot_exit": true,
-    "recent_files_limit": 25
-}
+# Performance & Session
+large_file_threshold_mb = 20
+hot_exit = true
+recent_files_limit = 25
 "#;
 
-pub const DEFAULT_KEYMAP_JSON: &str = r#"[
-    // subnotepad User Keybindings (JSONC)
-    // Example:
-    // { "keys": ["ctrl+shift+w"], "command": "toggle_word_wrap" }
-]
+const STARTER_SETTINGS_TOML: &str = r#"# Override any subnotepad default setting here.
+# Open "Preferences: Settings (Default Reference)" via Ctrl+Shift+P to view all options.
+"#;
+
+const STARTER_KEYMAP_TOML: &str = r#"# subnotepad User Keybindings
+# Example:
+# [[bindings]]
+# keys = ["ctrl+shift+w"] # a chord has two: ["ctrl+k", "ctrl+w"]
+# command = "toggle_word_wrap"
 "#;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -133,9 +136,8 @@ impl Settings {
         LineEnding::from_name(&self.default_line_ending).unwrap_or(LineEnding::Lf)
     }
 
-    pub fn parse_jsonc(raw: &str) -> Result<Self, String> {
-        let stripped = StripComments::new(raw.as_bytes());
-        let mut s: Settings = serde_json::from_reader(stripped).map_err(|e| e.to_string())?;
+    pub fn parse_toml(raw: &str) -> Result<Self, String> {
+        let mut s: Settings = toml_edit::de::from_str(raw).map_err(|e| one_line(&e))?;
         s.font_size = s.font_size.clamp(7.0, 72.0);
         s.line_height = s.line_height.clamp(1.0, 2.5);
         s.tab_size = s.tab_size.clamp(1, 16);
@@ -156,11 +158,11 @@ pub fn config_dir() -> PathBuf {
 }
 
 pub fn user_settings_path() -> PathBuf {
-    config_dir().join("settings.json")
+    config_dir().join("settings.toml")
 }
 
 pub fn user_keymap_path() -> PathBuf {
-    config_dir().join("keymap.json")
+    config_dir().join("keymap.toml")
 }
 
 pub fn session_path() -> PathBuf {
@@ -198,126 +200,158 @@ pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
-/// `raw` (JSON with comments) with the top-level string `key` set to `value`, leaving everything
-/// else, comments included, as it is. `None` when `raw` isn't an object this can edit safely.
-fn set_jsonc_string(raw: &str, key: &str, value: &str) -> Option<String> {
-    let parse = |s: &str| {
-        serde_json::from_reader::<_, serde_json::Map<String, serde_json::Value>>(
-            StripComments::new(s.as_bytes()),
-        )
-        .ok()
-    };
-    let mut want = parse(raw)?;
-    let old = want.insert(key.into(), value.into());
-    let quoted = serde_json::to_string(value).ok()?;
-
-    // Everything between strings and comments is ASCII punctuation, so bytes are enough
-    let b = raw.as_bytes();
-    let (mut i, mut depth) = (0, 0);
-    let mut open = None;
-    let mut last_key = None;
-    let mut span = None;
-    while i < b.len() {
-        let start = i;
-        match b[i] {
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                i += raw[i..].find('\n').unwrap_or(b.len() - i);
-                continue;
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2 + raw[i + 2..].find("*/")? + 2;
-                continue;
-            }
-            b'#' => {
-                i += raw[i..].find('\n').unwrap_or(b.len() - i);
-                continue;
-            }
-            b'"' => {
-                i += 1;
-                while *b.get(i)? != b'"' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
-                }
-                i += 1;
-                if depth == 1 {
-                    match last_key.take() {
-                        Some(k) if k == key => span = Some(start..i),
-                        Some(_) => {}
-                        None => last_key = serde_json::from_str::<String>(&raw[start..i]).ok(),
-                    }
-                }
-                continue;
-            }
-            b'{' | b'[' => {
-                depth += 1;
-                open.get_or_insert(i + 1);
-            }
-            b'}' | b']' => depth -= 1,
-            b',' if depth == 1 => last_key = None,
-            _ => {}
-        }
-        i += 1;
+/// A TOML error for the status bar: without the excerpt of the file, but with the line number.
+fn one_line(e: &impl std::fmt::Display) -> String {
+    let text = e.to_string();
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let first = lines.next().unwrap_or_default();
+    match lines.next_back() {
+        Some(last) => format!("{first}: {last}"),
+        None => first.to_string(),
     }
-
-    let mut out = raw.to_string();
-    match (span, old) {
-        (Some(span), _) => out.replace_range(span, &quoted),
-        (None, None) => {
-            let comma = if want.len() > 1 { "," } else { "" };
-            out.insert_str(open?, &format!("\n    \"{key}\": {quoted}{comma}"));
-        }
-        // Present, but not as a string
-        (None, Some(_)) => return None,
-    }
-    (parse(&out)? == want).then_some(out)
 }
 
-/// Remember `theme` in the user's settings.json.
-pub fn save_theme_setting(theme: &str) -> Result<(), String> {
-    let path = user_settings_path();
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => "{\n}\n".into(),
-        Err(e) => return Err(e.to_string()),
+/// `raw` (TOML) with the top-level `key` set to `value`, leaving everything else, comments
+/// included, as it is.
+fn set_toml_string(raw: &str, key: &str, value: &str) -> Result<String, String> {
+    let mut doc: DocumentMut = raw.parse().map_err(|e| one_line(&e))?;
+    let mut new = toml_edit::Value::from(value);
+    let only_comments = doc.is_empty();
+    match doc.get_mut(key) {
+        Some(item) => {
+            let old = item
+                .as_value()
+                .ok_or_else(|| format!("{key} is not a value"))?;
+            // The comment behind the value
+            *new.decor_mut() = old.decor().clone();
+            *item = new.into();
+        }
+        // Only comments so far: `insert` would put the key above them
+        None if only_comments => {
+            let gap = if raw.is_empty() || raw.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            return Ok(format!("{raw}{gap}{key} = {new}\n"));
+        }
+        None => {
+            doc.insert(key, new.into());
+        }
+    }
+    Ok(doc.to_string())
+}
+
+fn write_config(path: &Path, text: &str) -> Result<(), String> {
+    crate::async_io::save_rope_streaming(
+        &ropey::Rope::from_str(text),
+        path,
+        EncodingId::Utf8,
+        LineEnding::Lf,
+    )
+    .map(|_| ())
+}
+
+/// The settings.json of an older version (JSON with comments) as TOML. Settings this version
+/// doesn't know are kept; comments are not.
+fn settings_json_to_toml(raw: &str) -> Result<String, String> {
+    let mut map: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_reader(StripComments::new(raw.as_bytes())).map_err(|e| e.to_string())?;
+    // TOML has no null
+    map.retain(|_, v| !v.is_null());
+    let values = toml_edit::ser::to_string(&map).map_err(|e| e.to_string())?;
+    Settings::parse_toml(&values)?;
+    Ok(values)
+}
+
+/// The keymap.json of an older version (JSON with comments) as TOML. Invalid entries are kept, to
+/// be reported when the result is loaded; comments are not.
+fn keymap_json_to_toml(raw: &str) -> Result<String, String> {
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_reader(StripComments::new(raw.as_bytes())).map_err(|e| e.to_string())?;
+    let mut bindings = toml_edit::ArrayOfTables::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let entry =
+            toml_edit::ser::to_document(entry).map_err(|e| format!("entry {}: {e}", i + 1))?;
+        bindings.push(entry.as_table().clone());
+    }
+    let mut doc = DocumentMut::new();
+    if !bindings.is_empty() {
+        doc.insert("bindings", toml_edit::Item::ArrayOfTables(bindings));
+    }
+    Ok(doc.to_string())
+}
+
+/// Create the TOML file `path` if there is none: from the JSON file that versions up to 0.0.9
+/// kept beside it, or with only the `starter` comments.
+fn create_config(
+    path: &Path,
+    starter: &str,
+    convert: fn(&str) -> Result<String, String>,
+) -> Result<(), String> {
+    if path.exists() {
+        return Ok(());
+    }
+    let old = path.with_extension("json");
+    let name = |p: &Path| {
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
     };
-    let new = set_jsonc_string(&raw, "theme", theme).ok_or("settings.json could not be updated")?;
+    let text = match fs::read_to_string(&old) {
+        Ok(raw) => convert(&raw).map(|values| {
+            format!(
+                "{starter}# Converted from {}, which is no longer used but kept as a backup.\n\n{values}",
+                name(&old)
+            )
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(starter.into()),
+        Err(e) => Err(e.to_string()),
+    }
+    .map_err(|e| format!("{} could not be converted to {}: {e}", name(&old), name(path)))?;
+    write_config(path, &text)
+}
+
+fn create_settings() -> Result<(), String> {
+    create_config(
+        &user_settings_path(),
+        STARTER_SETTINGS_TOML,
+        settings_json_to_toml,
+    )
+}
+
+/// Remember `theme` in the user's settings.toml.
+pub fn save_theme_setting(theme: &str) -> Result<(), String> {
+    // Never a new file that would hide a settings.json that is still to be converted
+    create_settings()?;
+    let raw = fs::read_to_string(user_settings_path()).map_err(|e| e.to_string())?;
+    let new = set_toml_string(&raw, "theme", theme).map_err(|e| format!("settings.toml: {e}"))?;
     if new != raw {
-        crate::async_io::save_rope_streaming(
-            &ropey::Rope::from_str(&new),
-            &path,
-            EncodingId::Utf8,
-            LineEnding::Lf,
-        )?;
+        write_config(&user_settings_path(), &new)?;
     }
     Ok(())
 }
 
-/// Ensure config directory and starter user files exist, then load user settings.
+/// Ensure the config directory and settings.toml exist, then load user settings.
 pub fn ensure_and_load_settings() -> (Settings, Option<String>) {
     let dir = config_dir();
     if !dir.exists() {
         let _ = create_private_dir(&dir);
     }
 
-    let settings_file = user_settings_path();
-    if !settings_file.exists() {
-        let starter = "{\n    // Override any subnotepad default setting here.\n    // Open \"Preferences: Default Settings\" via Ctrl+Shift+P to view all options.\n}\n";
-        let _ = fs::write(&settings_file, starter);
+    if let Err(e) = create_settings() {
+        return (Settings::default(), Some(e));
     }
-
-    let keymap_file = user_keymap_path();
-    if !keymap_file.exists() {
-        let _ = fs::write(&keymap_file, DEFAULT_KEYMAP_JSON);
-    }
-
-    match fs::read_to_string(&settings_file) {
-        Ok(raw) => match Settings::parse_jsonc(&raw) {
-            Ok(s) => (s, None),
-            Err(e) => (
-                Settings::default(),
-                Some(format!("settings.json error: {e}")),
-            ),
-        },
-        Err(_) => (Settings::default(), None),
+    let loaded = fs::read_to_string(user_settings_path())
+        .map_err(|e| e.to_string())
+        .and_then(|raw| Settings::parse_toml(&raw));
+    match loaded {
+        Ok(s) => (s, None),
+        Err(e) => (
+            Settings::default(),
+            Some(format!("settings.toml error: {e}")),
+        ),
     }
 }
 
@@ -474,9 +508,9 @@ impl Command {
             Self::ZoomOut => "View: Zoom Out",
             Self::ZoomReset => "View: Reset Zoom",
             Self::OpenCommandPalette => "Command Palette",
-            Self::OpenUserSettings => "Preferences: Settings (User JSON)",
+            Self::OpenUserSettings => "Preferences: Settings (User TOML)",
             Self::OpenDefaultSettings => "Preferences: Settings (Default Reference)",
-            Self::OpenUserKeymap => "Preferences: Key Bindings (User JSON)",
+            Self::OpenUserKeymap => "Preferences: Key Bindings (User TOML)",
             Self::ReloadConfig => "Preferences: Reload Configuration",
             Self::Quit => "File: Quit",
         }
@@ -608,9 +642,17 @@ impl KeyStroke {
 }
 
 #[derive(Debug, Deserialize)]
-struct KeymapEntryJson {
+struct KeymapEntry {
     keys: Vec<String>,
     command: Command,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeymapFile {
+    /// Not `KeymapEntry` yet, so that one invalid entry doesn't disable the others
+    #[serde(default)]
+    bindings: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -717,43 +759,42 @@ impl Keymap {
         false
     }
 
-    /// The defaults plus the user's keymap.json. Invalid entries are skipped and reported.
+    /// The defaults plus the user's keymap.toml, which is created if there is none. Invalid entries
+    /// are skipped and reported.
     pub fn load_with_user_overrides() -> (Self, Option<String>) {
         let mut km = Self::with_defaults();
         let path = user_keymap_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            let stripped = StripComments::new(raw.as_bytes());
-            match serde_json::from_reader::<_, Vec<serde_json::Value>>(stripped) {
-                Ok(entries) => {
-                    let mut problems = Vec::new();
-                    for (i, entry) in entries.into_iter().enumerate() {
-                        let problem = match serde_json::from_value::<KeymapEntryJson>(entry) {
-                            Ok(e) => {
-                                let refs: Vec<&str> = e.keys.iter().map(|s| s.as_str()).collect();
-                                if km.bind(&refs, e.command) {
-                                    continue;
-                                }
-                                format!("invalid keys {:?}", e.keys)
-                            }
-                            Err(e) => {
-                                // Without serde's list of every valid command
-                                let e = e.to_string();
-                                e.split(", expected").next().unwrap_or(&e).to_string()
-                            }
-                        };
-                        problems.push(format!("entry {}: {problem}", i + 1));
+        if let Err(e) = create_config(&path, STARTER_KEYMAP_TOML, keymap_json_to_toml) {
+            return (km, Some(e));
+        }
+        let loaded = fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| toml_edit::de::from_str::<KeymapFile>(&raw).map_err(|e| one_line(&e)));
+        let entries = match loaded {
+            Ok(file) => file.bindings,
+            Err(e) => return (km, Some(format!("keymap.toml error: {e}"))),
+        };
+        let mut problems = Vec::new();
+        for (i, entry) in entries.into_iter().enumerate() {
+            let problem = match serde_json::from_value::<KeymapEntry>(entry) {
+                Ok(e) => {
+                    let refs: Vec<&str> = e.keys.iter().map(|s| s.as_str()).collect();
+                    if km.bind(&refs, e.command) {
+                        continue;
                     }
-                    if !problems.is_empty() {
-                        let msg = format!("keymap.json: skipped {}", problems.join("; "));
-                        return (km, Some(msg));
-                    }
+                    format!("invalid keys {:?}", e.keys)
                 }
                 Err(e) => {
-                    return (km, Some(format!("keymap.json error: {e}")));
+                    // Without serde's list of every valid command
+                    let e = e.to_string();
+                    e.split(", expected").next().unwrap_or(&e).to_string()
                 }
-            }
+            };
+            problems.push(format!("entry {}: {problem}", i + 1));
         }
-        (km, None)
+        let problem =
+            (!problems.is_empty()).then(|| format!("keymap.toml: skipped {}", problems.join("; ")));
+        (km, problem)
     }
 
     pub fn lookup_single(&self, ks: &KeyStroke) -> Option<Command> {
@@ -835,32 +876,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn setting_a_jsonc_string_keeps_comments_and_other_keys() {
-        let set = |raw: &str| set_jsonc_string(raw, "theme", "New \"x\"");
-        for raw in [
-            "{}",
-            "{\n    // only a comment with \"theme\": \"no\"\n}\n",
-            "{ \"font_size\": 12.0 } // end",
-            "{ /* { \"theme\" */ \"a\": {\"theme\": \"inner\"}, \"theme\" : \"Old\", \"b\": [\"theme\", \"z\"] }",
-            "{ \"b\": \"theme\", \"theme\": \"O\\\"ld\" }",
+    fn setting_a_string_keeps_comments_and_other_keys() {
+        let set = |raw: &str| set_toml_string(raw, "theme", "New \"x\"");
+        for (raw, want) in [
+            ("", "theme = 'New \"x\"'\n"),
+            ("# only", "# only\ntheme = 'New \"x\"'\n"),
+            (
+                "# top\ntheme = \"Old\" # behind\nb = 1\n",
+                "# top\ntheme = 'New \"x\"' # behind\nb = 1\n",
+            ),
+            (
+                "b = 1\n\n[other]\ntheme = \"inner\"\n",
+                "b = 1\ntheme = 'New \"x\"'\n\n[other]\ntheme = \"inner\"\n",
+            ),
         ] {
-            let out = set(raw).unwrap_or_else(|| panic!("{raw}"));
-            let map: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_reader(StripComments::new(out.as_bytes())).unwrap();
-            assert_eq!(map["theme"], "New \"x\"", "{out}");
-            assert_eq!(out.matches("//").count(), raw.matches("//").count());
-            assert_eq!(out.contains("inner"), raw.contains("inner"));
+            assert_eq!(set(raw).unwrap(), want);
         }
-        assert_eq!(set("{ broken"), None);
-        assert_eq!(set("{ \"theme\": 5 }"), None);
+        assert!(set("broken").is_err());
+        assert!(set("[theme]\na = 1\n").is_err());
     }
 
     #[test]
-    fn test_default_settings_jsonc_parses() {
-        let s = Settings::parse_jsonc(DEFAULT_SETTINGS_JSON).unwrap();
-        assert_eq!(s.tab_size, 4);
-        assert!(s.hot_exit);
-        assert_eq!(s.default_encoding_id(), EncodingId::Utf8);
+    fn default_settings_text_lists_every_setting_with_its_default() {
+        let s = Settings::parse_toml(DEFAULT_SETTINGS_TOML).unwrap();
+        assert_eq!(s, Settings::default());
+        let keys = |doc: &DocumentMut| {
+            let mut keys: Vec<String> = doc.iter().map(|(k, _)| k.to_string()).collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(
+            keys(&DEFAULT_SETTINGS_TOML.parse().unwrap()),
+            keys(&toml_edit::ser::to_document(&s).unwrap())
+        );
+    }
+
+    #[test]
+    fn old_json_settings_become_toml() {
+        let raw = r#"{
+            // my font
+            "font_family": "A \"b\" \\ ż",
+            "font_size": 18, /* whole number */
+            "line_height": 1.5,
+            "word_wrap": true,
+            "nothing": null,
+            "from_the_future": {"a": [1, "x"]}
+        }"#;
+        let toml = settings_json_to_toml(raw).unwrap();
+        let want = Settings {
+            font_family: "A \"b\" \\ ż".into(),
+            font_size: 18.0,
+            line_height: 1.5,
+            word_wrap: true,
+            ..Settings::default()
+        };
+        assert_eq!(Settings::parse_toml(&toml).unwrap(), want);
+        assert!(toml.contains("from_the_future"), "{toml}");
+
+        assert!(settings_json_to_toml("{ broken").is_err());
+        assert!(settings_json_to_toml("{ \"tab_size\": \"x\" }").is_err());
+    }
+
+    #[test]
+    fn toml_errors_fit_in_the_status_bar() {
+        let e = Settings::parse_toml("tab_size = 4\nword_wrap = 5\n").unwrap_err();
+        assert!(!e.contains('\n') && e.contains("line 2"), "{e}");
     }
 
     #[test]

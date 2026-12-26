@@ -271,7 +271,7 @@ impl EditorApp {
             })
         });
 
-        // Watch config directory for live JSON hot-reload
+        // Watch config directory for live hot-reload
         let watcher_proxy = proxy.clone();
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, _>| {
             if let Ok(ev) = res {
@@ -2187,7 +2187,7 @@ impl ApplicationHandler<AppEvent> for EditorApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // The theme may have been set to "Auto" since, from a menu or in settings.json
+        // The theme may have been set to "Auto" since, from a menu or in settings.toml
         self.follow_desktop_theme();
         let now = Instant::now();
         let blink_interval = Duration::from_millis(550);

@@ -25,7 +25,7 @@ Built specifically for **instant file viewing, log/config inspection, and surgic
 - **Sublime-Style Find & Replace** — Non-modal bottom bar (`Ctrl+F` / `Ctrl+H`), multi-line inputs (`Shift+Enter`), live match highlighting & match counter (`3 of 42`), Regex (with lookaround/backreference support), Case Sensitive, Whole Word, Wrap, In Selection, **Preserve Case** (`foo`→`bar`, `Foo`→`Bar`, `FOO`→`BAR`), **Find All → Multi-Cursor** (`Alt+Enter`), search history, and single-step Undo for *Replace All*.
 - **Multi-Cursor & Rectangular Selection** — `Ctrl+Click` carets, `Ctrl+D` (add next), `Ctrl+K, Ctrl+D` (skip next), `Alt+F3` (select all occurrences), `Alt+Drag` / Middle-drag / `Alt+Shift+Arrows` column box selection, smart 1-to-1 line multi-cursor paste, and an Overwrite/Insert toggle (`Ins`).
 - **Whole-File Scrollbar Ticks** — Subtle 0-px-overhead markers inside the scrollbar track showing all Find matches, Smart Highlights, and cursor positions across the entire file.
-- **JSONC Configuration with Live Hot-Reload** — Configure everything via `settings.json` and `keymap.json` in the config directory (`~/.config/subnotepad/`; `//` comments supported). Saving reloads settings, fonts, keybindings, and themes immediately.
+- **Plain-Text Configuration with Live Hot-Reload** — Configure everything via `settings.toml` and `keymap.toml` in the config directory (`~/.config/subnotepad/`; `#` comments supported). Saving reloads settings, fonts, keybindings, and themes immediately.
 - **Single-Instance CLI, `stdin` Piping & `$EDITOR` Wait Mode** — Opens files (`file:line:col`) as tabs in your existing window over a Unix domain socket (`-n` for a standalone window), accepts piped terminal output (`dmesg | subnotepad -`), and supports `-w` / `--wait` for `git commit` / `$EDITOR`.
 - **Drag & Drop** — Drop one or more files on the window to open them as tabs (files already open are switched to). Works on X11; not available on native Wayland, where `winit` 0.30 does not deliver file drops.
 - **Hot Exit & Tab Pinning** — Automatically restores open tabs, cursor/scroll positions, and unsaved scratch buffers across restarts, and remembers the window size; prompts (*Save / Don't Save / Cancel*) when closing dirty tabs; supports pinned tabs and a right-click tab context menu.
@@ -135,7 +135,13 @@ git commit
 
 ## Default Keyboard Shortcuts
 
-All shortcuts can be customized in `keymap.json` in the config directory (accessible via **Preferences → Key Bindings (User JSON)**).
+All shortcuts can be customized in `keymap.toml` in the config directory (accessible via **Preferences → Key Bindings (User TOML)**), with one `[[bindings]]` block per shortcut:
+
+```toml
+[[bindings]]
+keys = ["ctrl+shift+w"] # a chord has two: ["ctrl+k", "ctrl+w"]
+command = "toggle_word_wrap"
+```
 
 | Shortcut | Action |
 |---|---|
@@ -169,36 +175,36 @@ All shortcuts can be customized in `keymap.json` in the config directory (access
 
 ---
 
-## Configuration (`settings.json`)
+## Configuration (`settings.toml`)
 
-Configuration lives in `settings.json` in the config directory (`~/.config/subnotepad/settings.json`; openable via **Preferences → Settings (User JSON)** alongside **Settings (Default Reference)**). Changes apply immediately on save:
+Configuration lives in `settings.toml` in the config directory (`~/.config/subnotepad/settings.toml`; openable via **Preferences → Settings (User TOML)** alongside **Settings (Default Reference)**). Changes apply immediately on save.
 
-```jsonc
-{
-    "font_family": "monospace",
-    "font_size": 14.0,
-    "line_height": 1.4,
-    "theme": "Dark (Mariana)", // or "Auto": follow the light or dark setting of the desktop
-    "syntax_highlighting": false,
-    "tab_size": 4,
-    "insert_spaces": true,
-    "detect_indentation": true,
-    "auto_indent": true,
-    "word_wrap": false,
-    "show_line_numbers": true,
-    "show_whitespace": false,
-    "highlight_current_line": true,
-    "highlight_matching_brackets": true,
-    "smart_highlighting": true,
-    "scroll_past_end": true,
-    "trim_trailing_white_space_on_save": false,
-    "default_encoding": "UTF-8",
-    "fallback_encoding": "Windows-1252",
-    "default_line_ending": "LF",
-    "large_file_threshold_mb": 20,
-    "hot_exit": true,
-    "recent_files_limit": 25
-}
+Versions up to 0.0.9 used `settings.json` and `keymap.json`. If there is no `settings.toml` or `keymap.toml` yet, it is created from the old file, which stays as a backup and is no longer read. Comments are not carried over.
+
+```toml
+font_family = "monospace"
+font_size = 14.0
+line_height = 1.4
+theme = "Dark (Mariana)" # or "Auto": follow the light or dark setting of the desktop
+syntax_highlighting = false
+tab_size = 4
+insert_spaces = true
+detect_indentation = true
+auto_indent = true
+word_wrap = false
+show_line_numbers = true
+show_whitespace = false
+highlight_current_line = true
+highlight_matching_brackets = true
+smart_highlighting = true
+scroll_past_end = true
+trim_trailing_white_space_on_save = false
+default_encoding = "UTF-8"
+fallback_encoding = "Windows-1252"
+default_line_ending = "LF"
+large_file_threshold_mb = 20
+hot_exit = true
+recent_files_limit = 25
 ```
 
 ---
@@ -207,7 +213,7 @@ Configuration lives in `settings.json` in the config directory (`~/.config/subno
 
 The workspace is split into two crates for speed, testability, and zero UI lock-in:
 
-- **`crates/editor-core`** — Pure Rust core (zero GUI dependencies): `ropey` text buffer, multi-cursor & rectangular selection engine, transactional undo/redo history, 42-codec encoding & EOL engine (`encoding_rs` + `chardetng`), literal & regex search/replace with Preserve Case, zero-dependency single-pass syntax highlighter, JSONC settings/keymap loader, and Hot Exit session manager.
+- **`crates/editor-core`** — Pure Rust core (zero GUI dependencies): `ropey` text buffer, multi-cursor & rectangular selection engine, transactional undo/redo history, 42-codec encoding & EOL engine (`encoding_rs` + `chardetng`), literal & regex search/replace with Preserve Case, zero-dependency single-pass syntax highlighter, TOML settings/keymap loader, and Hot Exit session manager.
 - **`crates/editor-app`** — Native GUI & OS shell: `winit` windowing, `softbuffer` ARGB pixel canvas, `cosmic-text` HarfBuzz font shaping & rasterization, Unix domain socket single-instance IPC, `notify` live config watcher, `rfd` native file dialogs, and `arboard` clipboard integration.
 
 ## License

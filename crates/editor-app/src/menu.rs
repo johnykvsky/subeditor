@@ -510,7 +510,7 @@ pub fn build_menus(state: &EditorState) -> Vec<TopMenu> {
             items: vec![
                 cmd_item(
                     state,
-                    "Settings (User JSON)",
+                    "Settings (User TOML)",
                     Command::OpenUserSettings,
                     false,
                 ),
@@ -522,7 +522,7 @@ pub fn build_menus(state: &EditorState) -> Vec<TopMenu> {
                 ),
                 cmd_item(
                     state,
-                    "Key Bindings (User JSON)",
+                    "Key Bindings (User TOML)",
                     Command::OpenUserKeymap,
                     false,
                 ),

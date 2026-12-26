@@ -1,6 +1,6 @@
 //! Dispatch of keymap / menu / palette commands.
 
-use crate::config::{user_keymap_path, user_settings_path, Command, DEFAULT_SETTINGS_JSON};
+use crate::config::{user_keymap_path, user_settings_path, Command, DEFAULT_SETTINGS_TOML};
 use crate::document::{Document, SaveTarget};
 
 use super::{EditorState, PaletteMode, UiRequest};
@@ -330,9 +330,9 @@ impl EditorState {
                 let doc = Document::new_readonly_buffer(
                     id,
                     "Default Settings (Read-Only)".into(),
-                    DEFAULT_SETTINGS_JSON,
+                    DEFAULT_SETTINGS_TOML,
                     if self.settings.syntax_highlighting {
-                        "JSON".into()
+                        "TOML".into()
                     } else {
                         "Plain Text".into()
                     },

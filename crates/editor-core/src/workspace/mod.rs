@@ -618,7 +618,7 @@ pub struct EditorState {
     /// before discarding unsaved work.
     pub persists_session: bool,
     session_writer: session::SessionWriter,
-    /// Settings as last read from settings.json, without changes made since from the menus.
+    /// Settings as last read from settings.toml, without changes made since from the menus.
     settings_on_disk: Settings,
     /// How far the tab bar is scrolled to the right, in pixels.
     pub tab_scroll: f32,
@@ -919,7 +919,7 @@ impl EditorState {
             || !self.documents.iter().any(Self::doc_needs_save_prompt)
     }
 
-    /// Switch the theme and remember it in settings.json.
+    /// Switch the theme and remember it in settings.toml.
     pub fn set_theme(&mut self, name: &str) {
         self.settings.theme = name.to_string();
         self.apply_theme();
@@ -971,7 +971,7 @@ impl EditorState {
         self.find.invalidate();
     }
 
-    /// settings.json or keymap.json was written. Does nothing when the contents are already in
+    /// settings.toml or keymap.toml was written. Does nothing when the contents are already in
     /// effect (e.g. after `set_theme`), so options toggled from the menus aren't reset.
     pub fn config_files_changed(&mut self) {
         let (settings, s_err) = ensure_and_load_settings();
@@ -1000,7 +1000,7 @@ impl EditorState {
             } else if now_syntax_enabled && !doc.is_large_file && doc.syntax_name == "Plain Text" {
                 let detected =
                     if doc.title_override.as_deref() == Some("Default Settings (Read-Only)") {
-                        "JSON".to_string()
+                        "TOML".to_string()
                     } else {
                         let head = doc
                             .buffer
@@ -1017,7 +1017,7 @@ impl EditorState {
         if let Some(err) = s_err.or(k_err) {
             self.set_status(err);
         } else {
-            self.set_status("Reloaded settings.json & keymap.json");
+            self.set_status("Reloaded settings.toml & keymap.toml");
         }
     }
 

@@ -136,7 +136,7 @@ fn switching_hot_exit_off_while_closed_keeps_the_unsaved_text() {
     state.type_text("not saved anywhere");
     state.save_session().unwrap();
     drop(state);
-    fs::write(user_settings_path(), r#"{"hot_exit": false}"#).unwrap();
+    fs::write(user_settings_path(), "hot_exit = false\n").unwrap();
 
     let mut state = start();
     assert!(status(&state).contains("recovery"), "{}", status(&state));
@@ -269,13 +269,13 @@ fn saving_through_symlinks_keeps_them_and_opens_one_tab() {
 #[test]
 fn settings_behind_a_symlink_apply_when_saved() {
     let (_g, dir) = isolated();
-    let real = dir.join("settings.json");
-    fs::write(&real, r#"{"tab_size": 4}"#).unwrap();
+    let real = dir.join("real.toml");
+    fs::write(&real, "tab_size = 4\n").unwrap();
     std::os::unix::fs::symlink(&real, user_settings_path()).unwrap();
     let mut state = start();
     state.open_file(user_settings_path());
     state.execute_command(Command::SelectAll);
-    state.type_text(r#"{"tab_size": 7}"#);
+    state.type_text("tab_size = 7");
     save(&mut state);
     assert_eq!(state.settings.tab_size, 7, "{}", status(&state));
 
