@@ -62,15 +62,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install cargo-audit
+      - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-          cargo install cargo-audit --locked
+
+      - uses: Swatinem/rust-cache@v2
 
       # Fails on vulnerabilities; unmaintained crates are only listed
       - name: Audit
-        run: cargo audit
+        run: |
+          cargo install --locked cargo-audit
+          cargo audit
 
   bench:
     name: Performance budgets

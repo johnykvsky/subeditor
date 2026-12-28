@@ -71,6 +71,19 @@ Measured head-to-head on Linux (`X11`, isolated clean config for both editors, n
 
 ---
 
+## Download
+
+[Releases](https://github.com/johnykvsky/subeditor/releases) have a build for x86-64, made on Ubuntu
+24.04: it needs glibc 2.39 or newer. To install it for the current user, with `~/.local/bin` in your
+`PATH`:
+
+```bash
+tar -xzf subnotepad-*-linux-x86_64.tar.gz -C ~/.local --strip-components=1
+update-desktop-database ~/.local/share/applications
+```
+
+---
+
 ## Building & Installation
 
 ### Prerequisites
