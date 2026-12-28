@@ -4,7 +4,7 @@ A blazing-fast, lightweight desktop text editor written in **Rust**, inspired by
 
 Built specifically for **instant file viewing, log/config inspection, and surgical text editing** — without project management bloat, background indexers, or heavy scripting runtimes.
 
-[![CI](https://github.com/johnykvsky/subeditor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/johnykvsky/subeditor/actions/workflows/ci.yml)
+[![CI](https://github.com/johnykvsky/subnotepad/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/johnykvsky/subnotepad/actions/workflows/ci.yml)
 ![Version](https://img.shields.io/badge/version-v0.0.9-brightgreen)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 ![Rust 1.92+](https://img.shields.io/badge/Rust-1.92%2B-orange)
@@ -73,7 +73,7 @@ Measured head-to-head on Linux (`X11`, isolated clean config for both editors, n
 
 ## Download
 
-[Releases](https://github.com/johnykvsky/subeditor/releases) have a build for x86-64, made on Ubuntu
+[Releases](https://github.com/johnykvsky/subnotepad/releases) have a build for x86-64, made on Ubuntu
 24.04: it needs glibc 2.39 or newer. To install it for the current user, with `~/.local/bin` in your
 `PATH`:
 
