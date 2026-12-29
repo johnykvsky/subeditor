@@ -273,19 +273,13 @@ impl EditorApp {
 
         // Watch config directory for live hot-reload
         let watcher_proxy = proxy.clone();
-        let mut watcher = notify::recommended_watcher(move |res: Result<Event, _>| {
-            if let Ok(ev) = res {
-                let s_path = user_settings_path();
-                let k_path = user_keymap_path();
-                if ev.paths.iter().any(|p| p == &s_path || p == &k_path) {
-                    let _ = watcher_proxy.send_event(AppEvent::ConfigChanged);
-                }
-            }
-        })
-        .ok();
-        if let Some(ref mut w) = watcher {
-            let _ = w.watch(&config_dir(), RecursiveMode::NonRecursive);
-        }
+        let watcher = watch_config_files(
+            &config_dir(),
+            [user_settings_path(), user_keymap_path()],
+            move || {
+                let _ = watcher_proxy.send_event(AppEvent::ConfigChanged);
+            },
+        );
 
         let window_state = WindowState::load();
         let mut app = Self {
@@ -2412,6 +2406,24 @@ fn format_window_title(doc: &Document) -> String {
     }
 }
 
+/// Call `on_change` whenever one of `files`, which are in `dir`, is written, replaced or removed.
+fn watch_config_files(
+    dir: &Path,
+    files: [PathBuf; 2],
+    mut on_change: impl FnMut() + Send + 'static,
+) -> Option<RecommendedWatcher> {
+    let mut watcher = notify::recommended_watcher(move |res: Result<Event, _>| {
+        // Opening and reading are reported too. Reloading reads the files, so reacting to that
+        // would reload forever.
+        if res.is_ok_and(|ev| !ev.kind.is_access() && ev.paths.iter().any(|p| files.contains(p))) {
+            on_change();
+        }
+    })
+    .ok()?;
+    let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
+    Some(watcher)
+}
+
 fn main() {
     let args = CliArgs::parse();
 
@@ -2541,6 +2553,46 @@ mod tests {
             format_window_title(&doc),
             format!("● /tmp/notes.txt — {APP_TITLE}")
         );
+    }
+
+    #[test]
+    fn reading_a_config_file_does_not_count_as_a_change() {
+        // Not the shared test config directory: other tests write there
+        let dir = std::env::temp_dir().join(format!("subnotepad_watch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [dir.join("settings.toml"), dir.join("keymap.toml")];
+        for f in &files {
+            std::fs::write(f, "").unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watcher = watch_config_files(&dir, files.clone(), move || {
+            let _ = tx.send(());
+        });
+        assert!(watcher.is_some());
+
+        for f in &files {
+            std::fs::read(f).unwrap();
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+
+        let changed = || {
+            let seen = rx.recv_timeout(Duration::from_secs(10)).is_ok();
+            while rx.recv_timeout(Duration::from_millis(200)).is_ok() {}
+            seen
+        };
+        for f in &files {
+            std::fs::write(f, "# edited").unwrap();
+            assert!(changed(), "{} was written", f.display());
+            // Many editors save by replacing the file
+            let tmp = dir.join("new.tmp");
+            std::fs::write(&tmp, "# replaced").unwrap();
+            std::fs::rename(&tmp, f).unwrap();
+            assert!(changed(), "{} was replaced", f.display());
+        }
+
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
