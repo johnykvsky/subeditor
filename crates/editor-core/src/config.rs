@@ -4,7 +4,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
-use json_comments::StripComments;
 use serde::{Deserialize, Serialize};
 use toml_edit::DocumentMut;
 
@@ -252,78 +251,20 @@ fn write_config(path: &Path, text: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
-/// The settings.json of an older version (JSON with comments) as TOML. Settings this version
-/// doesn't know are kept; comments are not.
-fn settings_json_to_toml(raw: &str) -> Result<String, String> {
-    let mut map: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_reader(StripComments::new(raw.as_bytes())).map_err(|e| e.to_string())?;
-    // TOML has no null
-    map.retain(|_, v| !v.is_null());
-    let values = toml_edit::ser::to_string(&map).map_err(|e| e.to_string())?;
-    Settings::parse_toml(&values)?;
-    Ok(values)
-}
-
-/// The keymap.json of an older version (JSON with comments) as TOML. Invalid entries are kept, to
-/// be reported when the result is loaded; comments are not.
-fn keymap_json_to_toml(raw: &str) -> Result<String, String> {
-    let entries: Vec<serde_json::Value> =
-        serde_json::from_reader(StripComments::new(raw.as_bytes())).map_err(|e| e.to_string())?;
-    let mut bindings = toml_edit::ArrayOfTables::new();
-    for (i, entry) in entries.iter().enumerate() {
-        let entry =
-            toml_edit::ser::to_document(entry).map_err(|e| format!("entry {}: {e}", i + 1))?;
-        bindings.push(entry.as_table().clone());
-    }
-    let mut doc = DocumentMut::new();
-    if !bindings.is_empty() {
-        doc.insert("bindings", toml_edit::Item::ArrayOfTables(bindings));
-    }
-    Ok(doc.to_string())
-}
-
-/// Create the TOML file `path` if there is none: from the JSON file that versions up to 0.0.9
-/// kept beside it, or with only the `starter` comments.
-fn create_config(
-    path: &Path,
-    starter: &str,
-    convert: fn(&str) -> Result<String, String>,
-) -> Result<(), String> {
+/// Create the TOML file `path` with only the `starter` comments if there is none.
+fn create_config(path: &Path, starter: &str) -> Result<(), String> {
     if path.exists() {
         return Ok(());
     }
-    let old = path.with_extension("json");
-    let name = |p: &Path| {
-        p.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
-    };
-    let text = match fs::read_to_string(&old) {
-        Ok(raw) => convert(&raw).map(|values| {
-            format!(
-                "{starter}# Converted from {}, which is no longer used but kept as a backup.\n\n{values}",
-                name(&old)
-            )
-        }),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(starter.into()),
-        Err(e) => Err(e.to_string()),
-    }
-    .map_err(|e| format!("{} could not be converted to {}: {e}", name(&old), name(path)))?;
-    write_config(path, &text)
+    write_config(path, starter)
 }
 
 fn create_settings() -> Result<(), String> {
-    create_config(
-        &user_settings_path(),
-        STARTER_SETTINGS_TOML,
-        settings_json_to_toml,
-    )
+    create_config(&user_settings_path(), STARTER_SETTINGS_TOML)
 }
 
 /// Remember `theme` in the user's settings.toml.
 pub fn save_theme_setting(theme: &str) -> Result<(), String> {
-    // Never a new file that would hide a settings.json that is still to be converted
     create_settings()?;
     let raw = fs::read_to_string(user_settings_path()).map_err(|e| e.to_string())?;
     let new = set_toml_string(&raw, "theme", theme).map_err(|e| format!("settings.toml: {e}"))?;
@@ -764,7 +705,7 @@ impl Keymap {
     pub fn load_with_user_overrides() -> (Self, Option<String>) {
         let mut km = Self::with_defaults();
         let path = user_keymap_path();
-        if let Err(e) = create_config(&path, STARTER_KEYMAP_TOML, keymap_json_to_toml) {
+        if let Err(e) = create_config(&path, STARTER_KEYMAP_TOML) {
             return (km, Some(e));
         }
         let loaded = fs::read_to_string(&path)
@@ -909,32 +850,6 @@ mod tests {
             keys(&DEFAULT_SETTINGS_TOML.parse().unwrap()),
             keys(&toml_edit::ser::to_document(&s).unwrap())
         );
-    }
-
-    #[test]
-    fn old_json_settings_become_toml() {
-        let raw = r#"{
-            // my font
-            "font_family": "A \"b\" \\ ż",
-            "font_size": 18, /* whole number */
-            "line_height": 1.5,
-            "word_wrap": true,
-            "nothing": null,
-            "from_the_future": {"a": [1, "x"]}
-        }"#;
-        let toml = settings_json_to_toml(raw).unwrap();
-        let want = Settings {
-            font_family: "A \"b\" \\ ż".into(),
-            font_size: 18.0,
-            line_height: 1.5,
-            word_wrap: true,
-            ..Settings::default()
-        };
-        assert_eq!(Settings::parse_toml(&toml).unwrap(), want);
-        assert!(toml.contains("from_the_future"), "{toml}");
-
-        assert!(settings_json_to_toml("{ broken").is_err());
-        assert!(settings_json_to_toml("{ \"tab_size\": \"x\" }").is_err());
     }
 
     #[test]

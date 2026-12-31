@@ -282,32 +282,6 @@ fn a_picked_theme_is_remembered_without_resetting_other_options() {
 }
 
 #[test]
-fn settings_of_an_older_version_are_converted_once() {
-    let _guard = isolated();
-    fs::create_dir_all(config_dir()).unwrap();
-    let _ = fs::remove_file(user_settings_path());
-    let old = config_dir().join("settings.json");
-
-    // Can't be read: reported, and nothing hides it, not even picking a theme
-    fs::write(&old, "{ broken").unwrap();
-    let mut state = window();
-    let status = state.status_message.clone().unwrap();
-    assert!(status.contains("settings.json"), "{status}");
-    state.set_theme("Light (Clean)");
-    assert!(!user_settings_path().exists());
-
-    let json = "{\n    // mine\n    \"font_size\": 18.0\n}\n";
-    fs::write(&old, json).unwrap();
-    assert_eq!(window().settings.font_size, 18.0);
-    assert_eq!(fs::read_to_string(&old).unwrap(), json);
-
-    // From now on only the new file counts
-    fs::write(&old, "{\"font_size\": 30.0}").unwrap();
-    assert_eq!(window().settings.font_size, 18.0);
-    fs::remove_file(&old).unwrap();
-}
-
-#[test]
 fn reopening_with_an_encoding_asks_before_dropping_changes() {
     let _guard = isolated();
     let mut state = window();
@@ -413,43 +387,21 @@ command = "save"
 }
 
 #[test]
-fn a_keymap_of_an_older_version_is_converted() {
+fn chords_work_and_a_misspelt_table_is_reported() {
     let _guard = isolated();
     fs::create_dir_all(config_dir()).unwrap();
     let path = editor_core::config::user_keymap_path();
-    let _ = fs::remove_file(&path);
-    let old = config_dir().join("keymap.json");
-
-    // Can't be read: reported, and nothing hides it
-    fs::write(&old, "[ broken").unwrap();
-    let status = window().status_message.unwrap();
-    assert!(status.contains("keymap.json"), "{status}");
-    assert!(!path.exists());
-
-    let json = r#"[
-        // mine
-        { "keys": ["ctrl+u"], "command": "save" },
-        { "keys": ["ctrl+j"], "command": "nope" },
-        { "keys": ["ctrl+k", "ctrl+\\"], "command": "new_tab" }
-    ]"#;
-    fs::write(&old, json).unwrap();
-    let state = window();
+    let chord = "[[bindings]]\nkeys = [\"ctrl+k\", \"ctrl+\\\\\"]\ncommand = \"new_tab\"\n";
+    fs::write(&path, chord).unwrap();
     let key = |spec| KeyStroke::parse(spec).unwrap();
-    let km = &state.keymap;
-    assert_eq!(km.lookup_single(&key("ctrl+u")), Some(Command::Save));
-    let chord = km.lookup_chord(&key("ctrl+k"), &key("ctrl+\\"));
-    assert_eq!(chord, Some(Command::NewTab));
-    // The invalid entry is still there to be corrected
-    assert!(state.status_message.unwrap().contains("entry 2"));
-    let toml = fs::read_to_string(&path).unwrap();
-    assert_eq!(toml.matches("\n[[bindings]]\n").count(), 3, "{toml}");
-    assert_eq!(fs::read_to_string(&old).unwrap(), json);
+    let found = window()
+        .keymap
+        .lookup_chord(&key("ctrl+k"), &key("ctrl+\\"));
+    assert_eq!(found, Some(Command::NewTab));
 
-    // A misspelt table is reported, not ignored
     fs::write(&path, "[[binding]]\nkeys = [\"ctrl+u\"]\n").unwrap();
     let status = window().status_message.unwrap();
     assert!(status.contains("keymap.toml"), "{status}");
-    fs::remove_file(&old).unwrap();
     fs::remove_file(&path).unwrap();
 }
 

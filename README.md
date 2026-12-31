@@ -192,8 +192,6 @@ command = "toggle_word_wrap"
 
 Configuration lives in `settings.toml` in the config directory (`~/.config/subnotepad/settings.toml`; openable via **Preferences → Settings (User TOML)** alongside **Settings (Default Reference)**). Changes apply immediately on save.
 
-Versions up to 0.0.9 used `settings.json` and `keymap.json`. If there is no `settings.toml` or `keymap.toml` yet, it is created from the old file, which stays as a backup and is no longer read. Comments are not carried over.
-
 ```toml
 font_family = "monospace"
 font_size = 14.0
